@@ -5,28 +5,100 @@ import type { Color, Key } from 'chessground/types';
 import 'chessground/assets/chessground.base.css';
 import 'chessground/assets/chessground.brown.css';
 import 'chessground/assets/chessground.cburnett.css';
+import { DEFAULT_POSITION } from 'chess.js';
 import { ChessGame, type GameStatus } from '../game/chessGame';
 import { StockfishEngine, type EngineState } from '../engine/stockfish';
+import { BOT_LEVELS } from '../engine/botLevels';
+import { evaluateDrawPosition, shouldAcceptDrawOffer } from '../engine/drawOffer';
 import AnalysisPage from '../analysis/AnalysisPage';
+import ReviewPage from '../review/ReviewPage';
+import { exportPgn, movesForLine } from '../analysis/analysisModel';
+import {
+  loadActiveGame,
+  loadGameHistory,
+  parseReviewPgn,
+  saveCompletedGame,
+  saveInProgressGame,
+  type GameEndReason,
+  type SavedGame,
+} from '../review/reviewModel';
+
+type GameResult = '1-0' | '0-1' | '1/2-1/2';
+
+interface FinalOutcome {
+  title: string;
+  details: string;
+  result: GameResult;
+  termination: GameEndReason;
+  pgn: string;
+}
+
+function pgnWithResult(pgn: string, result: GameResult): string {
+  return pgn
+    .replace(/\[Result "(?:1-0|0-1|1\/2-1\/2|\*)"\]/, `[Result "${result}"]`)
+    .replace(/(?:1-0|0-1|1\/2-1\/2|\*)\s*$/, result);
+}
+
+function positionRepetitions(
+  fen: string,
+  history: Array<{ before: string; after: string }>,
+): number {
+  const identity = fen.split(' ').slice(0, 4).join(' ');
+  const positions = history.length
+    ? [history[0]?.before ?? fen, ...history.map((move) => move.after)]
+    : [fen];
+  return positions.filter((position) => position.split(' ').slice(0, 4).join(' ') === identity).length;
+}
+
+function restoreGame(saved: SavedGame | null): ChessGame {
+  const restored = new ChessGame();
+  if (!saved?.pgn) return restored;
+
+  try {
+    const parsed = parseReviewPgn(saved.pgn);
+    for (const move of parsed.moves) {
+      const result = restored.play(move.from, move.to, move.promotion);
+      if (!result.ok) throw new Error('A partida salva contém um lance inválido.');
+    }
+    return restored;
+  } catch (reason) {
+    console.error('Não foi possível restaurar a partida salva.', reason);
+    return new ChessGame();
+  }
+}
 
 function App() {
-  const [activePage, setActivePage] = useState<'play' | 'analysis'>('play');
+  const [activePage, setActivePage] = useState<'home' | 'play' | 'analysis' | 'review'>('home');
+  const [initialGame] = useState(() => {
+    const saved = loadActiveGame();
+    return { saved, game: restoreGame(saved) };
+  });
   const boardElement = useRef<HTMLDivElement>(null);
   const board = useRef<Api | null>(null);
-  const game = useRef(new ChessGame());
+  const game = useRef(initialGame.game);
   const engine = useRef<StockfishEngine | null>(null);
-  const playerColor = useRef<Color>('white');
+  const playerColor = useRef<Color>(initialGame.saved?.playerSide ?? 'white');
+  const gameEnded = useRef(false);
   const selectedSquare = useRef<Key | null>(null);
   const pointerOrigin = useRef<Key | null>(null);
   const illegalMoveTimeout = useRef<number | undefined>(undefined);
   const isEditingRef = useRef(false);
-  const [playerSide, setPlayerSide] = useState<Color>('white');
-  const [level, setLevel] = useState(10);
+  const isStandardGame = useRef(true);
+  const restoredGamePending = useRef(Boolean(initialGame.saved));
+  const [completedGames, setCompletedGames] = useState<SavedGame[]>(() => loadGameHistory());
+  const [playerSide, setPlayerSide] = useState<Color>(initialGame.saved?.playerSide ?? 'white');
+  const [level, setLevel] = useState(initialGame.saved?.level ?? 10);
+  const levelRef = useRef(level);
+  levelRef.current = level;
   const [engineState, setEngineState] = useState<EngineState>('loading');
-  const [gameStatus, setGameStatus] = useState<GameStatus>('playing');
+  const [gameStatus, setGameStatus] = useState<GameStatus>(() => game.current.status);
   const [illegalMove, setIllegalMove] = useState(false);
-  const [moveCount, setMoveCount] = useState(0);
+  const [moveCount, setMoveCount] = useState(() => game.current.getSanHistory().length);
   const [isEditingPosition, setIsEditingPosition] = useState(false);
+  const [showRestoredNotice, setShowRestoredNotice] = useState(Boolean(initialGame.saved));
+  const [finalOutcome, setFinalOutcome] = useState<FinalOutcome | null>(null);
+  const [drawOfferState, setDrawOfferState] = useState<'idle' | 'analyzing' | 'declined' | 'error'>('idle');
+  const [reviewRequest, setReviewRequest] = useState<{ id: number; pgn: string } | null>(null);
   const [editTurn, setEditTurn] = useState<'w' | 'b'>('w');
   const [selectedEditPiece, setSelectedEditPiece] = useState<{ type: 'p' | 'n' | 'b' | 'r' | 'q' | 'k'; color: 'w' | 'b' } | null>(null);
   const [eraseEditPiece, setEraseEditPiece] = useState(false);
@@ -37,6 +109,13 @@ function App() {
       window.clearTimeout(illegalMoveTimeout.current);
     }
     illegalMoveTimeout.current = window.setTimeout(() => setIllegalMove(false), 1800);
+  }, []);
+
+  const requestBotMove = useCallback((difficulty: number) => {
+    const legalMoves = game.current.legalMoves.map(
+      ({ from, to, promotion }) => `${from}${to}${promotion ?? ''}`,
+    );
+    engine.current?.search(game.current.fen, difficulty, legalMoves);
   }, []);
 
   const refreshBoard = useCallback(() => {
@@ -54,7 +133,9 @@ function App() {
         color:
           isEditingRef.current
             ? undefined
-            : !currentGame.isGameOver && currentGame.turn === (playerColor.current === 'white' ? 'w' : 'b')
+            : !currentGame.isGameOver &&
+                !gameEnded.current &&
+                currentGame.turn === (playerColor.current === 'white' ? 'w' : 'b')
             ? playerColor.current
             : undefined,
         dests: currentGame.getLegalDestinations() as Map<Key, Key[]>,
@@ -64,9 +145,68 @@ function App() {
     setMoveCount(currentGame.getSanHistory().length);
   }, []);
 
+  const finishGame = useCallback((
+    result: GameResult,
+    termination: GameEndReason,
+    title: string,
+    details: string,
+  ) => {
+    if (gameEnded.current) return;
+    gameEnded.current = true;
+    engine.current?.stop();
+    const pgn = exportPgn(
+      DEFAULT_POSITION,
+      movesForLine(game.current.getVerboseHistory()),
+    );
+    const finalPgn = pgnWithResult(pgn, result);
+    if (isStandardGame.current) {
+      try {
+        setCompletedGames(saveCompletedGame(finalPgn, result, termination));
+      } catch (reason) {
+        console.error('Não foi possível registrar o resultado da partida.', reason);
+      }
+    }
+    setFinalOutcome({ title, details, result, termination, pgn: finalPgn });
+    setDrawOfferState('idle');
+    refreshBoard();
+  }, [refreshBoard]);
+
+  const persistCurrentGame = useCallback(() => {
+    if (!isStandardGame.current || gameEnded.current) return;
+
+    const moves = movesForLine(game.current.getVerboseHistory());
+    const pgn = moves.length > 0 ? exportPgn(DEFAULT_POSITION, moves) : '';
+    try {
+      if (game.current.isGameOver) {
+        const status = game.current.status;
+        if (status === 'checkmate') {
+          const winner = game.current.turn === 'w' ? 'black' : 'white';
+          finishGame(
+            winner === 'white' ? '1-0' : '0-1',
+            'checkmate',
+            winner === 'white' ? 'Vitória das Brancas' : 'Vitória das Pretas',
+            'Xeque-mate.',
+          );
+        } else {
+          finishGame(
+            '1/2-1/2',
+            status === 'stalemate' ? 'stalemate' : 'draw',
+            'Empate',
+            status === 'stalemate' ? 'A partida terminou por afogamento.' : 'A partida terminou empatada.',
+          );
+        }
+        return;
+      }
+
+      setCompletedGames(saveInProgressGame(pgn, playerColor.current, levelRef.current));
+    } catch (reason) {
+      console.error('Não foi possível salvar a partida em andamento.', reason);
+    }
+  }, [finishGame]);
+
   const makeMove = useCallback(
     (from: string, to: string) => {
-      if (isEditingRef.current) return;
+      if (isEditingRef.current || gameEnded.current) return;
       setIllegalMove(false);
       const result = game.current.play(from, to);
       if (!result.ok) {
@@ -76,23 +216,56 @@ function App() {
       }
 
       refreshBoard();
+      persistCurrentGame();
       if (!game.current.isGameOver && game.current.turn !== (playerColor.current === 'white' ? 'w' : 'b')) {
-        engine.current?.search(game.current.fen, level);
+        requestBotMove(level);
       }
     },
-    [level, refreshBoard, showIllegalMove],
+    [level, persistCurrentGame, refreshBoard, requestBotMove, showIllegalMove],
   );
+
+  useEffect(() => {
+    if (
+      gameStatus !== 'checkmate' &&
+      gameStatus !== 'stalemate' &&
+      gameStatus !== 'draw'
+    ) {
+      return;
+    }
+    if (moveCount === 0 || gameEnded.current) return;
+
+    if (gameStatus === 'checkmate') {
+      const winner = game.current.turn === 'w' ? 'black' : 'white';
+      finishGame(
+        winner === 'white' ? '1-0' : '0-1',
+        'checkmate',
+        winner === 'white' ? 'Vitória das Brancas' : 'Vitória das Pretas',
+        'Xeque-mate.',
+      );
+    } else {
+      finishGame(
+        '1/2-1/2',
+        gameStatus === 'stalemate' ? 'stalemate' : 'draw',
+        'Empate',
+        gameStatus === 'stalemate' ? 'A partida terminou por afogamento.' : 'A partida terminou empatada.',
+      );
+    }
+  }, [finishGame, gameStatus, moveCount]);
 
   useEffect(() => {
     const gameInstance = game.current;
     const stockfish = new StockfishEngine(
       setEngineState,
       (move) => {
+        if (gameEnded.current) return;
         const from = move.slice(0, 2);
         const to = move.slice(2, 4);
         const promotion = move[4] ?? 'q';
         const result = gameInstance.play(from, to, promotion);
-        if (result.ok) refreshBoard();
+        if (result.ok) {
+          refreshBoard();
+          persistCurrentGame();
+        }
       },
     );
     engine.current = stockfish;
@@ -100,10 +273,10 @@ function App() {
       stockfish.destroy();
       engine.current = null;
     };
-  }, [refreshBoard]);
+  }, [persistCurrentGame, refreshBoard]);
 
   useEffect(() => {
-    if (!boardElement.current) return;
+    if (!boardElement.current || activePage !== 'play') return;
     const chessground = Chessground(boardElement.current, {
       fen: game.current.fen,
       orientation: playerSide,
@@ -217,11 +390,17 @@ function App() {
       chessground.destroy();
       board.current = null;
     };
-  }, [eraseEditPiece, isEditingPosition, makeMove, playerSide, refreshBoard, selectedEditPiece, showIllegalMove]);
+  }, [activePage, eraseEditPiece, isEditingPosition, makeMove, playerSide, refreshBoard, selectedEditPiece, showIllegalMove]);
 
   const startNewGame = (side: Color = playerSide) => {
     engine.current?.stop();
     isEditingRef.current = false;
+    isStandardGame.current = true;
+    restoredGamePending.current = false;
+    setShowRestoredNotice(false);
+    gameEnded.current = false;
+    setFinalOutcome(null);
+    setDrawOfferState('idle');
     setIsEditingPosition(false);
     playerColor.current = side;
     setPlayerSide(side);
@@ -229,13 +408,15 @@ function App() {
     setIllegalMove(false);
     selectedSquare.current = null;
     refreshBoard();
-    if (side === 'black' && engineState === 'ready') {
-      engine.current?.search(game.current.fen, level);
+    persistCurrentGame();
+    if (side === 'black' && (engineState === 'ready' || level === 0)) {
+      requestBotMove(level);
     }
   };
 
   const beginPositionEditing = () => {
     engine.current?.stop();
+    isStandardGame.current = false;
     isEditingRef.current = true;
     setIsEditingPosition(true);
     setEditTurn(game.current.turn);
@@ -251,8 +432,11 @@ function App() {
     setSelectedEditPiece(null);
     setEraseEditPiece(false);
     refreshBoard();
-    if (editTurn !== (playerSide === 'white' ? 'w' : 'b') && engineState === 'ready') {
-      engine.current?.search(game.current.fen, level);
+    if (
+      editTurn !== (playerSide === 'white' ? 'w' : 'b') &&
+      (engineState === 'ready' || level === 0)
+    ) {
+      requestBotMove(level);
     }
   };
 
@@ -263,12 +447,25 @@ function App() {
   };
 
   useEffect(() => {
-    if (playerSide === 'black' && moveCount === 0 && engineState === 'ready') {
-      engine.current?.search(game.current.fen, level);
+    if (engineState !== 'ready' && level !== 0) return;
+    if (restoredGamePending.current) {
+      restoredGamePending.current = false;
+      if (
+        !game.current.isGameOver &&
+        game.current.turn !== (playerColor.current === 'white' ? 'w' : 'b')
+      ) {
+        requestBotMove(level);
+      }
+      return;
     }
-  }, [engineState, level, moveCount, playerSide]);
+    if (playerSide === 'black' && moveCount === 0) {
+      requestBotMove(level);
+    }
+  }, [engineState, level, moveCount, playerSide, requestBotMove]);
 
   const currentTurn = game.current.turn === 'w' ? 'white' : 'black';
+  const botLevel = BOT_LEVELS[level] ?? BOT_LEVELS[10];
+  const botName = level === 0 ? 'Bot aleatório' : `Stockfish · nível ${level}`;
   const engineThinking = engineState === 'thinking';
   const moveHistory = game.current.getVerboseHistory();
   const pieceNames: Record<string, string> = {
@@ -289,24 +486,80 @@ function App() {
           : gameStatus === 'check'
             ? 'Xeque'
             : engineThinking
-              ? 'Stockfish está pensando…'
+                ? `${botName} está pensando…`
               : currentTurn === playerSide
                 ? 'Sua vez'
-                : 'Vez do Stockfish';
+                  : `Vez do ${botName}`;
+
+  const resignGame = () => {
+    if (
+      gameEnded.current ||
+      game.current.isGameOver ||
+      !window.confirm('Tem certeza que deseja desistir?')
+    ) return;
+    const winner = playerSide === 'white' ? 'Pretas' : 'Brancas';
+    finishGame(
+      playerSide === 'white' ? '0-1' : '1-0',
+      'resignation',
+      'Vitória por desistência',
+      `Vitória das ${winner}.`,
+    );
+  };
+
+  const offerDraw = async () => {
+    if (gameEnded.current || game.current.isGameOver || drawOfferState === 'analyzing' || engineThinking) return;
+    const fen = game.current.fen;
+    const botColor = playerColor.current === 'white' ? 'b' : 'w';
+    setDrawOfferState('analyzing');
+    try {
+      const evaluation = await evaluateDrawPosition(fen);
+      if (gameEnded.current || game.current.fen !== fen) {
+        setDrawOfferState('idle');
+        return;
+      }
+      const accepts = shouldAcceptDrawOffer(
+        fen,
+        botColor,
+        evaluation,
+        positionRepetitions(fen, game.current.getVerboseHistory()),
+      );
+      if (accepts) {
+        finishGame(
+          '1/2-1/2',
+          'agreement',
+          'Empate',
+          `O bot aceitou a oferta de empate (avaliação Stockfish, profundidade ${evaluation.depth}).`,
+        );
+      } else {
+        setDrawOfferState('declined');
+      }
+    } catch (reason) {
+      console.error('Não foi possível avaliar a oferta de empate.', reason);
+      setDrawOfferState('error');
+    }
+  };
 
   return (
     <main className="min-h-screen bg-[#161512] text-[#e8e6e3]">
-      <header className="flex h-16 items-center justify-between border-b border-white/10 px-5 sm:px-8">
+      <header className="flex min-h-16 flex-wrap items-center justify-between gap-y-2 border-b border-white/10 px-5 py-2 sm:px-8">
         <div className="flex items-center gap-3">
           <div className="flex h-9 w-9 items-center justify-center rounded-lg bg-[#81b64c] text-2xl text-[#161512]">
             ♞
           </div>
           <div>
+            <p className="owner-signature">DONO: isaak oni-chan🫣</p>
             <h1 className="text-sm font-bold tracking-wide">XADREZ</h1>
             <p className="text-[11px] text-[#8f8d89]">Fundação de jogo</p>
           </div>
         </div>
         <nav className="flex items-center gap-1" aria-label="Menu principal">
+          <button
+            className={`main-nav-button ${activePage === 'home' ? 'active' : ''}`}
+            aria-current={activePage === 'home' ? 'page' : undefined}
+            onClick={() => setActivePage('home')}
+          >
+            Início
+          </button>
           <button
             className={`main-nav-button ${activePage === 'play' ? 'active' : ''}`}
             aria-current={activePage === 'play' ? 'page' : undefined}
@@ -321,8 +574,59 @@ function App() {
           >
             Análise
           </button>
+          <button
+            className={`main-nav-button ${activePage === 'review' ? 'active' : ''}`}
+            aria-current={activePage === 'review' ? 'page' : undefined}
+            onClick={() => setActivePage('review')}
+          >
+            Revisar Partida
+          </button>
         </nav>
       </header>
+
+      <section className={`${activePage === 'home' ? '' : 'hidden'} home-page mx-auto max-w-6xl px-4 py-10 sm:px-8`}>
+        <div className="home-welcome">
+          <span className="home-knight" aria-hidden="true">♞</span>
+          <div>
+            <p className="home-eyebrow">ISAAK CHESS · ESTUDE NO SEU RITMO</p>
+            <h2>Jogue. Analise. Evolua.</h2>
+            <p>Escolha uma atividade para começar. Suas partidas contra o bot são salvas neste navegador.</p>
+          </div>
+        </div>
+
+        <div className="home-options" aria-label="Opções disponíveis">
+          <button className="home-option" onClick={() => setActivePage('play')}>
+            <span className="home-option-icon" aria-hidden="true">♟</span>
+            <span className="home-option-title">Jogar contra o bot</span>
+            <span className="home-option-copy">Enfrente Stockfish em 20 níveis ou experimente o nível aleatório.</span>
+            <span className="home-option-action">Abrir jogo →</span>
+          </button>
+          <button className="home-option" onClick={() => setActivePage('analysis')}>
+            <span className="home-option-icon" aria-hidden="true">⌕</span>
+            <span className="home-option-title">Analisar posição ou PGN</span>
+            <span className="home-option-copy">Importe PGN/FEN, navegue pelos lances e consulte as variantes do motor.</span>
+            <span className="home-option-action">Abrir análise →</span>
+          </button>
+          <button className="home-option" onClick={() => setActivePage('review')}>
+            <span className="home-option-icon" aria-hidden="true">▤</span>
+            <span className="home-option-title">Revisar partida</span>
+            <span className="home-option-copy">Revise jogos salvos ou cole um PGN para receber um relatório de lances.</span>
+            <span className="home-option-action">Abrir revisão →</span>
+          </button>
+        </div>
+
+        <section className="home-suggestions" aria-labelledby="home-suggestions-title">
+          <div>
+            <p className="home-eyebrow">IDEIAS PARA SUA PRÓXIMA SESSÃO</p>
+            <h3 id="home-suggestions-title">Sugestões</h3>
+          </div>
+          <ul>
+            <li><span>01</span>Compare como joga o bot nos níveis 0 e 20.</li>
+            <li><span>02</span>Traga um PGN ou FEN de uma posição que queira entender.</li>
+            <li><span>03</span>Depois de jogar, revise os lances e confira as principais alternativas.</li>
+          </ul>
+        </section>
+      </section>
 
       <div className={`${activePage === 'play' ? '' : 'hidden'} mx-auto grid max-w-6xl gap-8 px-4 py-8 md:grid-cols-[minmax(0,660px)_300px] md:items-center md:px-8`}>
         <section className="mx-auto w-full max-w-[660px]">
@@ -330,7 +634,7 @@ function App() {
             <div className={`player-icon ${currentTurn === 'black' ? 'piece-black' : ''}`}>♟</div>
             <div className="min-w-0 flex-1">
               <p className="truncate text-sm font-semibold">
-                {currentTurn === playerSide ? 'Você' : 'Stockfish'}
+                {currentTurn === playerSide ? 'Você' : botName}
               </p>
               <p className="text-xs text-[#a6a39d]">{statusText}</p>
             </div>
@@ -343,13 +647,18 @@ function App() {
             <span>{playerSide === 'white' ? '♙ Brancas' : '♟ Pretas'} — você</span>
             <span>{moveCount === 0 ? 'Nova partida' : `${Math.ceil(moveCount / 2)} lances`}</span>
           </div>
+          {showRestoredNotice && (
+            <p className="mt-2 text-xs text-[#a5cf74]" role="status">
+              Partida em andamento restaurada automaticamente deste navegador.
+            </p>
+          )}
         </section>
 
         <aside className="rounded-xl border border-white/10 bg-[#211f1c] p-5">
           <div className="mb-5">
-            <h2 className="text-base font-bold">Jogar contra Stockfish</h2>
+            <h2 className="text-base font-bold">Jogar contra o bot</h2>
             <p className="mt-1 text-xs leading-5 text-[#a6a39d]">
-              Motor de xadrez real, executado localmente no navegador.
+              Nível 0 joga aleatoriamente; nos demais níveis, Stockfish real roda localmente.
             </p>
           </div>
 
@@ -481,26 +790,55 @@ function App() {
               Dificuldade
             </label>
             <span className="rounded bg-[#34322e] px-2 py-1 text-xs font-bold text-[#a5cf74]">
-              {level} / 20
+              {level} / 20 · {botLevel.elo === 'sem Elo' ? botLevel.elo : `${botLevel.elo} Elo`}
             </span>
           </div>
           <input
             id="level"
             className="level-slider mb-1"
             type="range"
-            min="1"
+            min="0"
             max="20"
             value={level}
             onChange={(event) => setLevel(Number(event.target.value))}
           />
           <div className="mb-6 flex justify-between text-[10px] text-[#8f8d89]">
-            <span>Iniciante</span>
-            <span>Avançado</span>
+            <span>0 · Aleatório</span>
+            <span>20 · Força total</span>
           </div>
+          <p className="mb-5 text-xs leading-5 text-[#a6a39d]" aria-live="polite">
+            <strong className="text-[#c5c3bd]">{botLevel.title}:</strong> {botLevel.description}
+            <br />
+            Elo é uma estimativa e pode variar conforme posição e tempo de busca. Nível 0 não tem rating comparável.
+          </p>
 
           <button className="primary-button" onClick={() => startNewGame()}>
             Nova partida
           </button>
+          {!gameEnded.current && !isEditingPosition && (
+            <div className="mt-3 grid grid-cols-2 gap-2">
+              <button className="clear-button" onClick={resignGame}>Desistir</button>
+              <button
+                className="edit-position-button"
+                onClick={offerDraw}
+                disabled={drawOfferState === 'analyzing' || engineThinking}
+              >
+                {drawOfferState === 'analyzing'
+                  ? 'Avaliando…'
+                  : engineThinking ? 'Aguarde o bot…' : 'Oferecer Empate'}
+              </button>
+            </div>
+          )}
+          {drawOfferState === 'declined' && (
+            <p className="mt-2 text-center text-xs text-[#e7b45a]" role="status">
+              O bot recusou o empate.
+            </p>
+          )}
+          {drawOfferState === 'error' && (
+            <p className="mt-2 text-center text-xs text-red-300" role="alert">
+              Não foi possível avaliar a oferta de empate.
+            </p>
+          )}
           <div className="mt-4 flex items-center gap-2 text-xs text-[#a6a39d]" aria-live="polite">
             <span className={`engine-indicator ${engineState}`} />
             {engineState === 'loading'
@@ -508,8 +846,10 @@ function App() {
               : engineState === 'error'
                 ? 'Falha ao carregar o motor'
                 : engineThinking
-                  ? 'Stockfish está pensando…'
-                  : 'Stockfish pronto'}
+                  ? `${botName} está pensando…`
+                  : level === 0
+                    ? 'Bot aleatório pronto'
+                    : 'Stockfish pronto'}
           </div>
           {engineState === 'error' && (
             <p className="mt-2 text-xs text-red-300">Verifique se os arquivos do motor foram carregados.</p>
@@ -523,6 +863,50 @@ function App() {
         </aside>
       </div>
       <AnalysisPage active={activePage === 'analysis'} />
+      <ReviewPage
+        active={activePage === 'review'}
+        history={completedGames}
+        reviewRequest={reviewRequest}
+      />
+      {finalOutcome && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4">
+          <section
+            className="w-full max-w-md rounded-2xl border border-white/10 bg-[#211f1c] p-6 text-center shadow-2xl"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="final-result-title"
+          >
+            <div className="mb-3 text-4xl" aria-hidden="true">♟</div>
+            <h2 id="final-result-title" className="text-2xl font-extrabold">{finalOutcome.title}</h2>
+            <p className="mt-2 text-sm text-[#a6a39d]">{finalOutcome.details}</p>
+            <div className="mt-6 grid gap-2">
+              <button className="primary-button" onClick={() => startNewGame()}>
+                Jogar Novamente
+              </button>
+              <button
+                className="edit-position-button"
+                onClick={() => {
+                  setFinalOutcome(null);
+                  setActivePage('home');
+                }}
+              >
+                Voltar ao Menu
+              </button>
+              <button
+                className="edit-position-button"
+                disabled={game.current.getSanHistory().length === 0}
+                onClick={() => {
+                  setReviewRequest({ id: Date.now(), pgn: finalOutcome.pgn });
+                  setFinalOutcome(null);
+                  setActivePage('review');
+                }}
+              >
+                Analisar Partida
+              </button>
+            </div>
+          </section>
+        </div>
+      )}
     </main>
   );
 }

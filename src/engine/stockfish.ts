@@ -37,13 +37,23 @@ export class StockfishEngine {
     }
   }
 
-  search(fen: string, level: number): void {
+  search(fen: string, level: number, legalMoves: readonly string[] = []): void {
+    if (level === 0) {
+      const move = legalMoves[Math.floor(Math.random() * legalMoves.length)];
+      if (move) this.onBestMove(move);
+      return;
+    }
+
     if (!this.isReady || this.pendingSearch) return;
     this.pendingSearch = true;
     this.onState('thinking');
     this.worker.postMessage(`setoption name Skill Level value ${level}`);
     this.worker.postMessage(`position fen ${fen}`);
-    this.worker.postMessage(`go depth ${Math.min(10 + Math.floor(level / 2), 20)}`);
+    if (level === 20) {
+      this.worker.postMessage('go movetime 5000');
+    } else {
+      this.worker.postMessage(`go depth ${Math.min(10 + Math.floor(level / 2), 20)}`);
+    }
   }
 
   stop(): void {

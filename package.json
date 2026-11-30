@@ -9,7 +9,7 @@
     "prebuild": "node scripts/copy-stockfish.cjs",
     "build": "tsc -b && vite build",
     "preview": "vite preview --host 0.0.0.0",
-    "test:analysis": "node --test tests/analysis/analysisModel.test.mjs"
+    "test:analysis": "node --test tests/analysis"
   },
   "dependencies": {
     "chess.js": "^1.4.0",
