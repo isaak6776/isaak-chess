@@ -13,6 +13,7 @@ import {
   saveCompletedGame,
   saveInProgressGame,
 } from '../../src/review/reviewModel.ts';
+import { coachCommentary } from '../../src/review/reviewCoach.ts';
 
 function evaluatedPositions(baseFen, moves, scores, bestMoves = []) {
   return reviewPositions(baseFen, moves).map((position, index) => {
@@ -32,7 +33,7 @@ function evaluatedPositions(baseFen, moves, scores, bestMoves = []) {
   });
 }
 
-test('accuracy reaches 100 for lossless play and maps score to quality labels', () => {
+test('accuracy remains an estimate even for lossless play', () => {
   const parsed = parsePgn('1. e4 e5 *');
   const positions = evaluatedPositions(
     parsed.baseFen,
@@ -41,10 +42,12 @@ test('accuracy reaches 100 for lossless play and maps score to quality labels', 
     ['e2e4', 'e7e5'],
   );
   const moves = classifyReviewedMoves(parsed.baseFen, parsed.moves, positions);
-  assert.equal(accuracyScore(moves, 'w'), 100);
-  assert.equal(accuracyScore(moves, 'b'), 100);
-  assert.equal(accuracyQuality(100), 'Perfeita');
-  assert.equal(accuracyQuality(95), 'Magnífica');
+  assert.equal(accuracyScore(moves, 'w'), 99.9);
+  assert.equal(accuracyScore(moves, 'b'), 99.9);
+  assert.equal(accuracyQuality(99.9), 'Muito alta (estimada)');
+  assert.equal(accuracyScore([], 'w'), null);
+  assert.equal(accuracyQuality(null), 'Sem lances para estimar');
+  assert.equal(accuracyQuality(90), 'Excelente');
   assert.equal(accuracyQuality(59), 'Necessita Melhoria');
   assert.equal(moves.length, parsed.moves.length);
 });
@@ -87,6 +90,24 @@ test('returns a visible label for every move classification', () => {
     'missed-chance', 'capivarada',
   ];
   assert.ok(grades.every((grade) => gradeLabel(grade) && typeof grade === 'string'));
+});
+
+test('coach comments explain the move category and stay tied to the engine estimate', () => {
+  const parsed = parsePgn('1. e4 *');
+  const positions = evaluatedPositions(
+    parsed.baseFen,
+    parsed.moves,
+    [35, -35],
+    ['e2e4'],
+  );
+  const [review] = classifyReviewedMoves(parsed.baseFen, parsed.moves, positions);
+  const analytical = coachCommentary(review, 'analytical');
+  const supportive = coachCommentary(review, 'supportive');
+
+  assert.match(analytical, /classificado como excelente/);
+  assert.match(analytical, /Stockfish/);
+  assert.match(supportive, /Boa leitura/);
+  assert.notEqual(analytical, supportive);
 });
 
 test('autosaves an active game in history and converts it when completed', () => {

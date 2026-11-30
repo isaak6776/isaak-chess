@@ -75,6 +75,14 @@ export class StockfishReviewEngine {
       return;
     }
     const results = [...this.lines.values()].sort((a, b) => a.multipv - b.multipv);
+    if (results.length === 0) {
+      this.run = null;
+      this.onState(
+        'error',
+        `Stockfish não retornou uma avaliação para a posição ${activeRun.currentIndex + 1}; nenhum resultado foi estimado.`,
+      );
+      return;
+    }
     this.onPosition(activeRun.currentIndex, results);
     activeRun.currentIndex += 1;
     this.onProgress(activeRun.currentIndex, activeRun.positions.length);

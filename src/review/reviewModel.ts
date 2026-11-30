@@ -349,18 +349,18 @@ function bestSanForPosition(fen: string, uci: string): string | null {
   }
 }
 
-export function accuracyScore(moves: ReviewedMove[], color: 'w' | 'b'): number {
+export function accuracyScore(moves: ReviewedMove[], color: 'w' | 'b'): number | null {
   const playerMoves = moves.filter((review) => review.move.color === color);
-  if (!playerMoves.length) return 100;
+  if (!playerMoves.length) return null;
   const averageLoss = playerMoves.reduce((sum, review) => sum + review.centipawnLoss, 0) /
     playerMoves.length;
   const accuracy = 103.1668 * Math.exp(-0.04354 * (averageLoss / 100)) - 3.1669;
-  return Math.round(Math.max(0, Math.min(100, accuracy)) * 10) / 10;
+  return Math.round(Math.max(0, Math.min(99.9, accuracy)) * 10) / 10;
 }
 
-export function accuracyQuality(accuracy: number): string {
-  if (accuracy >= 100) return 'Perfeita';
-  if (accuracy >= 95) return 'Magnífica';
+export function accuracyQuality(accuracy: number | null): string {
+  if (accuracy === null) return 'Sem lances para estimar';
+  if (accuracy >= 95) return 'Muito alta (estimada)';
   if (accuracy >= 90) return 'Excelente';
   if (accuracy >= 80) return 'Muito Boa';
   if (accuracy >= 70) return 'Boa';
