@@ -649,6 +649,13 @@ body {
   font-size: 11px;
 }
 
+.review-method-note {
+  margin: -8px 0 18px;
+  color: #96938c;
+  font-size: 11px;
+  line-height: 1.5;
+}
+
 .review-summary-counts {
   display: grid;
   grid-template-columns: repeat(4, minmax(72px, 1fr));
@@ -950,6 +957,16 @@ body {
   font-weight: 900;
 }
 
+.review-grade-source {
+  display: block;
+  margin-bottom: 2px;
+  color: #85827c;
+  font-size: 9px;
+  font-weight: 750;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+}
+
 .review-move-heading p {
   margin-top: 1px;
   color: #9b9993;
@@ -977,6 +994,132 @@ body {
 .review-opportunity {
   background: rgb(129 182 76 / 12%);
   color: #b5d98d;
+}
+
+.review-coach-card {
+  margin-top: 14px;
+  border: 1px solid #625c72;
+  border-radius: 9px;
+  background: linear-gradient(140deg, #302a38, #211f1c 78%);
+  padding: 12px;
+}
+
+.review-coach-card.supportive {
+  border-color: #5b6b5b;
+  background: linear-gradient(140deg, #28352c, #211f1c 78%);
+}
+
+.review-coach-heading,
+.review-coach-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.review-coach-heading > div {
+  display: grid;
+  gap: 3px;
+}
+
+.review-coach-heading small,
+.review-voice-note {
+  color: #a7a1b1;
+  font-size: 9px;
+}
+
+.review-coach-card.supportive .review-coach-heading small,
+.review-coach-card.supportive .review-voice-note {
+  color: #a2b29f;
+}
+
+.review-coach-heading strong {
+  color: #e8e2f2;
+  font-size: 12px;
+}
+
+.review-coach-card.supportive .review-coach-heading strong {
+  color: #dcebd8;
+}
+
+.review-coach-heading > span {
+  display: grid;
+  width: 30px;
+  height: 30px;
+  flex: none;
+  place-items: center;
+  border: 1px solid #81748e;
+  border-radius: 50%;
+  color: #d6c5e9;
+  font-family: Georgia, "Times New Roman", serif;
+  font-size: 16px;
+}
+
+.review-coach-card.supportive .review-coach-heading > span {
+  border-color: #71876d;
+  color: #c5dfbd;
+}
+
+.review-coach-card > p {
+  margin: 10px 0;
+  color: #d0ccd5;
+  font-size: 11px;
+  line-height: 1.55;
+}
+
+.review-coach-card.supportive > p {
+  color: #cbd4c8;
+}
+
+.review-coach-select {
+  display: flex;
+  gap: 4px;
+}
+
+.review-coach-select button,
+.review-coach-speak {
+  border: 1px solid #514b59;
+  border-radius: 5px;
+  background: #292630;
+  padding: 6px 9px;
+  color: #c9c3d0;
+  font-size: 10px;
+  font-weight: 700;
+}
+
+.review-coach-select button.active {
+  border-color: #9c82b6;
+  background: #443750;
+  color: #f0e5fb;
+}
+
+.review-coach-card.supportive .review-coach-select button,
+.review-coach-card.supportive .review-coach-speak {
+  border-color: #4a5949;
+  background: #252d25;
+  color: #c4d2bf;
+}
+
+.review-coach-card.supportive .review-coach-select button.active {
+  border-color: #8ca785;
+  background: #394b37;
+  color: #e0f0d8;
+}
+
+.review-coach-speak {
+  border-color: #9081a0;
+  color: #e1d3ee;
+}
+
+.review-coach-card.supportive .review-coach-speak {
+  border-color: #7b9276;
+  color: #d7e8d0;
+}
+
+.review-voice-note {
+  display: block;
+  margin-top: 7px;
+  line-height: 1.4;
 }
 
 .review-eval-pair {

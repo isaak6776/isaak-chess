@@ -18,8 +18,9 @@ import {
 } from './reviewModel';
 import { StockfishReviewEngine, type ReviewEngineState } from './reviewEngine';
 import { uciMovesToSan, type AnalysisMove } from '../analysis/analysisModel';
+import { coachCommentary, type CoachStyle } from './reviewCoach';
 
-const DEPTH = 12;
+const DEPTH = 16;
 
 function scoreLabel(position: PositionReview | undefined): string {
   const line = position?.evaluation;
@@ -63,15 +64,15 @@ export default function ReviewPage({
   reviewRequest: { id: number; pgn: string } | null;
 }) {
   const engine = useRef<StockfishReviewEngine | null>(null);
-  const analysisPassRef = useRef(0);
   const [pgnText, setPgnText] = useState('');
   const [importedPgn, setImportedPgn] = useState('');
   const [positions, setPositions] = useState<PositionReview[]>([]);
   const [reviewMoves, setReviewMoves] = useState<ReviewedMove[]>([]);
   const [selectedPly, setSelectedPly] = useState(0);
+  const [coachStyle, setCoachStyle] = useState<CoachStyle>('analytical');
+  const [voiceState, setVoiceState] = useState<'idle' | 'speaking' | 'unavailable'>('idle');
   const [engineState, setEngineState] = useState<ReviewEngineState>('ready');
   const [progress, setProgress] = useState({ completed: 0, total: 0 });
-  const [analysisPass, setAnalysisPass] = useState(0);
   const [error, setError] = useState('');
 
   const selectedMove = reviewMoves.find((review) => review.ply === selectedPly);
@@ -89,9 +90,7 @@ export default function ReviewPage({
 
     const reviewEngine = new StockfishReviewEngine(
       (state, detail) => {
-        setEngineState(
-          state === 'complete' && analysisPassRef.current === 1 ? 'analyzing' : state,
-        );
+        setEngineState(state);
         if (state === 'error') setError(detail ?? 'Stockfish não está disponível.');
       },
       (index, lines) => {
@@ -116,6 +115,11 @@ export default function ReviewPage({
   }, [active]);
 
   useEffect(() => {
+    if (typeof window === 'undefined' || !('speechSynthesis' in window)) return;
+    return () => window.speechSynthesis.cancel();
+  }, []);
+
+  useEffect(() => {
     if (
       progress.total > 0 &&
       progress.completed >= progress.total &&
@@ -128,16 +132,7 @@ export default function ReviewPage({
         ),
         positions,
       );
-      if (analysisPassRef.current === 1) {
-        analysisPassRef.current = 2;
-        setAnalysisPass(2);
-        setProgress({ completed: 0, total: progress.total });
-        setEngineState('analyzing');
-        engine.current?.start(positions, DEPTH);
-      } else if (analysisPassRef.current === 2) {
-        setReviewMoves(classified);
-        setEngineState('complete');
-      }
+      setReviewMoves(classified);
     }
   }, [positions, progress]);
 
@@ -162,8 +157,6 @@ export default function ReviewPage({
       setReviewMoves([]);
       setSelectedPly(imported.moves.length);
       setProgress({ completed: 0, total: nextPositions.length });
-      analysisPassRef.current = 1;
-      setAnalysisPass(1);
       setEngineState('analyzing');
       setError('');
       engine.current?.start(nextPositions, DEPTH);
@@ -175,6 +168,39 @@ export default function ReviewPage({
   const loadSavedGame = (saved: SavedGame) => startReview(saved.pgn);
 
   const loadCurrentPgn = () => startReview(pgnText);
+
+  const speakSelectedMove = () => {
+    if (!selectedMove || typeof window === 'undefined' || !('speechSynthesis' in window)) {
+      setVoiceState('unavailable');
+      return;
+    }
+
+    const synthesis = window.speechSynthesis;
+    synthesis.cancel();
+    const utterance = new SpeechSynthesisUtterance(
+      coachCommentary(selectedMove, coachStyle),
+    );
+    utterance.lang = 'pt-BR';
+    utterance.rate = 0.94;
+    utterance.pitch = coachStyle === 'analytical' ? 0.9 : 1;
+    const portugueseVoice = synthesis.getVoices().find(
+      (voice) => voice.lang.toLowerCase() === 'pt-br',
+    ) ?? synthesis.getVoices().find(
+      (voice) => voice.lang.toLowerCase().startsWith('pt'),
+    );
+    if (portugueseVoice) utterance.voice = portugueseVoice;
+    utterance.onend = () => setVoiceState('idle');
+    utterance.onerror = () => setVoiceState('unavailable');
+    setVoiceState('speaking');
+    synthesis.speak(utterance);
+  };
+
+  const stopSpeech = () => {
+    if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+      window.speechSynthesis.cancel();
+    }
+    setVoiceState('idle');
+  };
 
   useEffect(() => {
     if (active && reviewRequest) startReview(reviewRequest.pgn);
@@ -304,13 +330,13 @@ export default function ReviewPage({
           {completedSummary && (
             <section className="review-summary" aria-label="Resumo da partida">
               <div className="review-summary-score">
-                <span>Precisão das brancas</span>
-                <strong>{whiteAccuracy.toFixed(1)}%</strong>
+                <span>Precisão estimada das brancas</span>
+                <strong>{whiteAccuracy === null ? '—' : `${whiteAccuracy.toFixed(1)}%`}</strong>
                 <small>{accuracyQuality(whiteAccuracy)}</small>
               </div>
               <div className="review-summary-score">
-                <span>Precisão das pretas</span>
-                <strong>{blackAccuracy.toFixed(1)}%</strong>
+                <span>Precisão estimada das pretas</span>
+                <strong>{blackAccuracy === null ? '—' : `${blackAccuracy.toFixed(1)}%`}</strong>
                 <small>{accuracyQuality(blackAccuracy)}</small>
               </div>
               <div className="review-summary-counts">
@@ -323,6 +349,13 @@ export default function ReviewPage({
                 <Count grade="capivarada" count={gradeCounts.capivarada} />
               </div>
             </section>
+          )}
+          {completedSummary && (
+            <p className="review-method-note">
+              Estimativa baseada na perda média de avaliação por lance. Stockfish analisou cada posição
+              localmente com limite solicitado d{DEPTH}; não é uma medida de certeza e pode variar com
+              a posição, o dispositivo e a versão do motor.
+            </p>
           )}
 
           <div className="review-workspace">
@@ -391,6 +424,7 @@ export default function ReviewPage({
                       {gradeIcon(selectedMove.grade)}
                     </span>
                     <div>
+                      <small className="review-grade-source">Tipo de avaliação · estimativa do motor</small>
                       <h2 style={{ color: gradeColor(selectedMove.grade) }}>{gradeLabel(selectedMove.grade)}</h2>
                       <p>Lance {Math.ceil(selectedMove.ply / 2)}{selectedMove.move.color === 'w' ? '.' : '…'} {selectedMove.move.san}</p>
                     </div>
@@ -402,6 +436,42 @@ export default function ReviewPage({
                   {selectedMove.missedOpportunity && (
                     <p className="review-opportunity">{selectedMove.missedOpportunity}</p>
                   )}
+                  <section className={`review-coach-card ${coachStyle}`} aria-label="Treinadores de xadrez">
+                    <div className="review-coach-heading">
+                      <div>
+                        <small>COMENTÁRIO DE TREINO</small>
+                        <strong>{coachStyle === 'analytical' ? 'Íris · análise direta' : 'Tom · treino encorajador'}</strong>
+                      </div>
+                      <span aria-hidden="true">{coachStyle === 'analytical' ? 'I' : 'T'}</span>
+                    </div>
+                    <p>{coachCommentary(selectedMove, coachStyle)}</p>
+                    <div className="review-coach-actions">
+                      <div className="review-coach-select" aria-label="Escolher treinador">
+                        <button
+                          className={coachStyle === 'analytical' ? 'active' : ''}
+                          onClick={() => setCoachStyle('analytical')}
+                          aria-pressed={coachStyle === 'analytical'}
+                        >
+                          Íris
+                        </button>
+                        <button
+                          className={coachStyle === 'supportive' ? 'active' : ''}
+                          onClick={() => setCoachStyle('supportive')}
+                          aria-pressed={coachStyle === 'supportive'}
+                        >
+                          Tom
+                        </button>
+                      </div>
+                      <button className="review-coach-speak" onClick={voiceState === 'speaking' ? stopSpeech : speakSelectedMove}>
+                        {voiceState === 'speaking' ? 'Parar voz' : 'Ouvir'}
+                      </button>
+                    </div>
+                    <small className="review-voice-note" role="status">
+                      {voiceState === 'unavailable'
+                        ? 'Voz do navegador indisponível neste dispositivo.'
+                        : 'Fala autoral · voz em português do navegador, se disponível.'}
+                    </small>
+                  </section>
                   <div className="review-eval-pair">
                     <div><small>Avaliação antes</small><strong>{scoreLabel(selectedMove.before)}</strong></div>
                     <span>→</span>
@@ -486,9 +556,9 @@ export default function ReviewPage({
                   {engineState === 'error'
                     ? 'Não foi possível analisar a partida com Stockfish.'
                     : engineState === 'complete'
-                      ? `Duas passagens concluídas · profundidade ${DEPTH}`
+                      ? `Análise concluída · limite solicitado d${DEPTH}`
                       : engineState === 'analyzing'
-                        ? `Passagem ${analysisPass} de 2 · Stockfish analisando posição ${progress.completed + 1} de ${progress.total}`
+                        ? `Stockfish analisando posição ${progress.completed + 1} de ${progress.total} · limite d${DEPTH}`
                         : 'Carregue uma partida para começar.'}
                 </p>
                 {engineState === 'analyzing' && (
