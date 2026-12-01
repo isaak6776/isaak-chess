@@ -563,6 +563,73 @@ body {
   gap: 18px;
 }
 
+.review-engine-options {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: end;
+  gap: 12px;
+  margin-top: 12px;
+  border: 1px solid rgb(255 255 255 / 8%);
+  border-radius: 7px;
+  background: #1a1917;
+  padding: 10px;
+}
+
+.review-mode-buttons,
+.review-depth-options > div {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.review-mode-buttons button,
+.review-depth-options button {
+  border: 1px solid #45423d;
+  border-radius: 5px;
+  background: #292724;
+  padding: 6px 8px;
+  color: #bcb9b2;
+  font-size: 10px;
+  font-weight: 700;
+}
+
+.review-mode-buttons button.active,
+.review-depth-options button.active {
+  border-color: #9c77f5;
+  background: #392b59;
+  color: #eee5ff;
+}
+
+.engine-setting,
+.review-depth-options {
+  display: grid;
+  gap: 5px;
+  color: #aaa7a0;
+  font-size: 10px;
+  font-weight: 700;
+}
+
+.engine-setting select {
+  min-height: 28px;
+  border: 1px solid #45423d;
+  border-radius: 5px;
+  background: #292724;
+  padding: 4px 7px;
+  color: #e8e6e3;
+}
+
+.review-engine-runtime,
+.review-engine-stats {
+  margin-top: 6px;
+  color: #a7a49d;
+  font-size: 10px;
+  line-height: 1.5;
+}
+
+.review-engine-runtime {
+  color: #cbb6ff;
+}
+
 .review-label {
   display: block;
   margin-bottom: 8px;

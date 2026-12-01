@@ -16,16 +16,20 @@ import {
 import {
   StockfishAnalysisEngine,
   type AnalysisEngineState,
+  type EngineSearchStats,
   type EngineVariation,
 } from '../engine/analysisEngine';
 
 const INITIAL_FEN = new Chess().fen();
 const EMPTY_FEN = '8/8/8/8/8/8/8/8 w - - 0 1';
 const DEPTHS = [
-  { depth: 8, label: 'Baixa' },
-  { depth: 14, label: 'Média' },
-  { depth: 20, label: 'Alta' },
-  { depth: 30, label: 'Máxima' },
+  { depth: 8, label: '8' },
+  { depth: 14, label: '14' },
+  { depth: 18, label: '18' },
+  { depth: 20, label: '20' },
+  { depth: 25, label: '25' },
+  { depth: 30, label: '30' },
+  { depth: 35, label: '35' },
 ] as const;
 const PIECE_SET = [
   { role: 'pawn', white: '♙', black: '♟', name: 'Peão' },
@@ -49,6 +53,7 @@ interface PointerPoint {
 interface SearchState {
   fen: string;
   depth: number;
+  multipv: 1 | 3;
   enabled: boolean;
   ply: number;
 }
@@ -119,7 +124,8 @@ export default function AnalysisPage({ active }: { active: boolean }) {
   const editTurnRef = useRef<'w' | 'b'>('w');
   const searchStateRef = useRef<SearchState>({
     fen: INITIAL_FEN,
-    depth: 14,
+    depth: 18,
+    multipv: 1,
     enabled: true,
     ply: 0,
   });
@@ -131,10 +137,14 @@ export default function AnalysisPage({ active }: { active: boolean }) {
   const [editTurn, setEditTurn] = useState<'w' | 'b'>('w');
   const [selectedPiece, setSelectedPiece] = useState<SelectedPiece | null>(null);
   const [eraseMode, setEraseMode] = useState(false);
-  const [depth, setDepth] = useState(14);
+  const [depth, setDepth] = useState(18);
+  const [multipv, setMultipv] = useState<1 | 3>(1);
+  const [analysisMode, setAnalysisMode] = useState<'quick' | 'deep' | 'custom'>('quick');
   const [analysisEnabled, setAnalysisEnabled] = useState(true);
   const [engineState, setEngineState] = useState<AnalysisEngineState>('loading');
   const [variations, setVariations] = useState<EngineVariation[]>([]);
+  const [engineStats, setEngineStats] = useState<EngineSearchStats>({ depth: 0 });
+  const [engineMessage, setEngineMessage] = useState('');
   const [pgnText, setPgnText] = useState('');
   const [fenText, setFenText] = useState('');
   const [error, setError] = useState('');
@@ -158,6 +168,7 @@ export default function AnalysisPage({ active }: { active: boolean }) {
   searchStateRef.current = {
     fen: currentFen,
     depth,
+    multipv,
     enabled: analysisEnabled && !isEditing,
     ply,
   };
@@ -175,13 +186,14 @@ export default function AnalysisPage({ active }: { active: boolean }) {
     }
 
     const analysisEngine = new StockfishAnalysisEngine(
-      setEngineState,
+      (state, detail) => {
+        setEngineState(state);
+        if (detail) setEngineMessage(detail);
+      },
       setVariations,
+      setEngineStats,
     );
     engine.current = analysisEngine;
-    if (searchStateRef.current.enabled) {
-      analysisEngine.analyze(searchStateRef.current.fen, searchStateRef.current.depth);
-    }
     return () => {
       analysisEngine.destroy();
       if (engine.current === analysisEngine) engine.current = null;
@@ -191,11 +203,12 @@ export default function AnalysisPage({ active }: { active: boolean }) {
   useEffect(() => {
     if (!active || !engine.current) return;
     if (analysisEnabled && !isEditing) {
-      engine.current.analyze(currentFen, depth);
+      setEngineStats({ depth: 0 });
+      engine.current.analyze(currentFen, depth, multipv);
     } else {
       engine.current.stop();
     }
-  }, [active, analysisEnabled, currentFen, depth, isEditing]);
+  }, [active, analysisEnabled, currentFen, depth, isEditing, multipv]);
 
   useEffect(() => {
     if (!active || !boardElement.current) return;
@@ -395,7 +408,18 @@ export default function AnalysisPage({ active }: { active: boolean }) {
 
   const topVariation = variations.find((variation) => variation.multipv === 1);
   const score = formatScore(topVariation, positionGame.turn());
-  const displayedDepth = variations.reduce((best, variation) => Math.max(best, variation.depth), 0);
+  const displayedDepth = topVariation?.depth ?? engineStats.depth;
+  const formattedNps = engineStats.nps
+    ? `${new Intl.NumberFormat('pt-BR').format(engineStats.nps)} nós/s`
+    : '— nós/s';
+  const applyAnalysisMode = (mode: 'quick' | 'deep') => {
+    const nextDepth = mode === 'quick' ? 18 : 30;
+    const nextMultipv = mode === 'quick' ? 1 : 3;
+    setAnalysisMode(mode);
+    setDepth(nextDepth);
+    setMultipv(nextMultipv);
+    setEngineStats({ depth: 0 });
+  };
 
   return (
     <section className={`${active ? '' : 'hidden'} analysis-layout mx-auto grid max-w-6xl gap-6 px-4 py-6 lg:grid-cols-[minmax(0,650px)_minmax(310px,1fr)] lg:px-8`}>
@@ -407,14 +431,14 @@ export default function AnalysisPage({ active }: { active: boolean }) {
               Estude posições e partidas com Stockfish.
             </p>
           </div>
-          <span className="rounded-full bg-[#302e2a] px-3 py-1 text-xs text-[#a5cf74]">
+          <span className="max-w-[65%] rounded-full bg-[#302e2a] px-3 py-1 text-xs text-[#a5cf74]">
             {engineState === 'error'
-              ? 'Motor indisponível'
+              ? engineMessage || 'Motor indisponível'
               : engineState === 'loading'
                 ? 'Carregando motor…'
                 : engineState === 'analyzing'
-                  ? `Analisando · profundidade ${displayedDepth || '—'}`
-                  : 'Stockfish pronto'}
+                  ? `${analysisMode === 'quick' ? 'Rápida' : analysisMode === 'deep' ? 'Profunda' : 'Personalizada'} · d${displayedDepth || 0}/${depth} · ${formattedNps}`
+                  : engineMessage || 'Stockfish pronto'}
           </span>
         </div>
 
@@ -478,6 +502,9 @@ export default function AnalysisPage({ active }: { active: boolean }) {
               <p className="mt-3 text-xs text-[#9b9993]">
                 Profundidade <strong className="text-[#e8e6e3]">{displayedDepth || '—'}</strong>
               </p>
+              <p className="mt-1 text-xs text-[#9b9993]">
+                Velocidade <strong className="text-[#e8e6e3]">{formattedNps}</strong>
+              </p>
             </div>
           </div>
         </section>
@@ -487,19 +514,47 @@ export default function AnalysisPage({ active }: { active: boolean }) {
             <h2 className="analysis-section-title">Análise do motor</h2>
             <button
               className={`analysis-toggle ${analysisEnabled ? 'is-on' : ''}`}
-              onClick={() => {
-                if (analysisEnabled) {
-                  setAnalysisEnabled(false);
-                  engine.current?.stop();
-                } else {
-                  setAnalysisEnabled(true);
-                  engine.current?.analyze(currentFen, depth);
-                }
-              }}
+              onClick={() => setAnalysisEnabled((enabled) => !enabled)}
             >
-              {analysisEnabled ? 'Parar' : 'Analisar'}
+              {analysisEnabled ? 'Pausar' : 'Retomar'}
             </button>
           </div>
+          <div className="mb-3 grid grid-cols-2 gap-2">
+            <button
+              className={`depth-option ${analysisMode === 'quick' ? 'active' : ''}`}
+              onClick={() => applyAnalysisMode('quick')}
+            >
+              Análise rápida · d18
+            </button>
+            <button
+              className={`depth-option ${analysisMode === 'deep' ? 'active' : ''}`}
+              onClick={() => applyAnalysisMode('deep')}
+            >
+              Análise profunda · d30
+            </button>
+          </div>
+          <div className="mb-3">
+            <label className="engine-setting">
+              Variações (MultiPV)
+              <select
+                value={multipv}
+                onChange={(event) => {
+                  const nextMultipv = Number(event.target.value) as 1 | 3;
+                  setMultipv(nextMultipv);
+                  setAnalysisMode(
+                    depth === 18 && nextMultipv === 1
+                      ? 'quick'
+                      : depth === 30 && nextMultipv === 3 ? 'deep' : 'custom',
+                  );
+                  setEngineStats({ depth: 0 });
+                }}
+              >
+                <option value={1}>1 · mais rápido</option>
+                <option value={3}>3 · comparar</option>
+              </select>
+            </label>
+          </div>
+          <p className="mb-2 text-[11px] text-[#85827c]">Limite de profundidade</p>
           <div className="mb-4 grid grid-cols-2 gap-2">
             {DEPTHS.map((option) => (
               <button
@@ -507,15 +562,20 @@ export default function AnalysisPage({ active }: { active: boolean }) {
                 className={`depth-option ${depth === option.depth ? 'active' : ''}`}
                 onClick={() => {
                   setDepth(option.depth);
-                  if (analysisEnabled) engine.current?.analyze(currentFen, option.depth);
+                  setAnalysisMode(
+                    option.depth === 18 && multipv === 1
+                      ? 'quick'
+                      : option.depth === 30 && multipv === 3 ? 'deep' : 'custom',
+                  );
+                  setEngineStats({ depth: 0 });
                 }}
               >
-                {option.label}
+                d{option.label}
               </button>
             ))}
           </div>
           <p className="mb-4 text-[11px] text-[#85827c]">
-            Busca até a profundidade selecionada; o motor é interrompido pelo botão Parar.
+            Stockfish Full 19 com NNUE. A análise profunda pode levar bastante tempo; interrompa e retome quando quiser.
           </p>
 
           <h3 className="analysis-subtitle">Melhor lance e variantes</h3>

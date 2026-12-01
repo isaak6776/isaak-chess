@@ -4,6 +4,10 @@ const path = require('node:path');
 const sourceDirectory = path.resolve(__dirname, '../node_modules/stockfish/bin');
 const targetDirectory = path.resolve(__dirname, '../public/engine');
 const files = [
+  'stockfish-19.js',
+  'stockfish-19.wasm',
+  'stockfish-19-single.js',
+  'stockfish-19-single.wasm',
   'stockfish-19-lite-single.js',
   'stockfish-19-lite-single.wasm',
 ];
