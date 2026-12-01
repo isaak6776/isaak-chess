@@ -18,6 +18,12 @@ export interface PersonalityBot {
   style: 'beginner' | 'aggressive' | 'positional' | 'strategic' | 'tactical' | 'master';
 }
 
+export interface PersonalityCandidate {
+  move: string;
+  scoreType: 'cp' | 'mate';
+  score: number;
+}
+
 export const PERSONALITY_BOTS: PersonalityBot[] = [
   {
     id: 'pawnbot',
@@ -355,4 +361,36 @@ export function choosePersonalityMove(
     return candidates[Math.abs(index)]?.move ?? scored[0]?.move ?? null;
   }
   return scored[0]?.move ?? null;
+}
+
+export function choosePersonalityCandidate(
+  fen: string,
+  candidates: readonly PersonalityCandidate[],
+  botId: PersonalityBotId,
+  toleranceCp: number,
+  engineMove: string,
+): string | null {
+  const baseline = candidates.find((candidate) => candidate.move === engineMove);
+  const best = candidates
+    .filter((candidate) => candidate.scoreType === 'cp')
+    .reduce<PersonalityCandidate | undefined>(
+      (current, candidate) => !current || candidate.score > current.score ? candidate : current,
+      undefined,
+    );
+  if (
+    !baseline ||
+    baseline.scoreType !== 'cp' ||
+    !best ||
+    best.score - baseline.score > toleranceCp
+  ) {
+    return null;
+  }
+
+  const styleCandidates = candidates
+    .filter((candidate) =>
+      candidate.scoreType === 'cp' &&
+      best.score - candidate.score <= toleranceCp,
+    )
+    .map((candidate) => candidate.move);
+  return choosePersonalityMove(fen, styleCandidates, botId);
 }

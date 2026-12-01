@@ -18,10 +18,19 @@ class FakeWorker {
 
   postMessage(message) {
     this.messages.push(message);
-    if (message === 'uci') this.emit('uciok');
+    if (message === 'uci') {
+      this.emit('option name Skill Level type spin default 20 min 0 max 20');
+      this.emit('option name UCI_LimitStrength type check default false');
+      this.emit('option name UCI_Elo type spin default 1350 min 1320 max 3190');
+      this.emit('option name MultiPV type spin default 1 min 1 max 500');
+      this.emit('uciok');
+    }
     else if (message === 'isready') this.emit('readyok');
     else if (message === 'stop') this.emit('bestmove e2e4');
     else if (message.startsWith('go ')) {
+      this.emit('info depth 18 multipv 1 score cp 0 pv e1e2');
+      this.emit('info depth 18 multipv 2 score cp -10 pv c4c6');
+      this.emit('info depth 18 multipv 3 score cp -100 pv c4b5');
       const move = FakeWorker.nextBestMoves.shift();
       if (move) this.emit(`bestmove ${move}`);
     }
@@ -99,6 +108,62 @@ test('a newer Stockfish search replaces an in-flight result', async () => {
     assert.ok(FakeWorker.instances[0].messages.includes(
       'position fen rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq - 0 1',
     ));
+  } finally {
+    engine.destroy();
+    restoreWorker();
+  }
+});
+
+test('a personality bot uses its target Elo and only biases near-equal Stockfish lines', async () => {
+  const restoreWorker = installWorker(['e1e2']);
+  const fen = '4k3/8/8/8/2Q5/8/8/4K3 w - - 0 1';
+  const moves = [];
+  let engine;
+  const moveReceived = new Promise((resolve) => {
+    engine = new StockfishEngine(() => {}, (move) => {
+      moves.push(move);
+      resolve(move);
+    });
+  });
+
+  try {
+    engine.search(fen, 0, ['e1e2', 'c4c6'], { id: 'knightx', elo: 2300 });
+    assert.equal(await moveReceived, 'c4c6');
+    const messages = FakeWorker.instances[0].messages;
+    assert.ok(messages.includes('setoption name UCI_LimitStrength value true'));
+    assert.ok(messages.includes('setoption name UCI_Elo value 2300'));
+    assert.ok(messages.includes('setoption name Skill Level value 20'));
+    assert.ok(messages.includes('setoption name MultiPV value 3'));
+    assert.ok(messages.includes('go movetime 2000'));
+    assert.deepEqual(moves, ['c4c6']);
+  } finally {
+    engine.destroy();
+    restoreWorker();
+  }
+});
+
+test('low-rated personality bots use the rating-mapped Skill Level fallback', async () => {
+  const restoreWorker = installWorker(['e2e4']);
+  let engine;
+  const engineReady = new Promise((resolve) => {
+    engine = new StockfishEngine((state) => {
+      if (state === 'ready') resolve();
+    }, () => {});
+  });
+
+  try {
+    await engineReady;
+    engine.search(
+      'rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1',
+      0,
+      ['e2e4'],
+      { id: 'pawnbot', elo: 400 },
+    );
+    await new Promise((resolve) => setImmediate(resolve));
+    const messages = FakeWorker.instances[0].messages;
+    assert.ok(messages.includes('setoption name UCI_LimitStrength value false'));
+    assert.ok(messages.includes('setoption name Skill Level value 3'));
+    assert.ok(messages.includes('go depth 11'));
   } finally {
     engine.destroy();
     restoreWorker();

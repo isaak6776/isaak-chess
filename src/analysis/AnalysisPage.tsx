@@ -30,6 +30,9 @@ const DEPTHS = [
   { depth: 25, label: '25' },
   { depth: 30, label: '30' },
   { depth: 35, label: '35' },
+  { depth: 40, label: '40' },
+  { depth: 45, label: '45' },
+  { depth: 50, label: '50' },
 ] as const;
 const PIECE_SET = [
   { role: 'pawn', white: '♙', black: '♟', name: 'Peão' },
@@ -413,8 +416,8 @@ export default function AnalysisPage({ active }: { active: boolean }) {
     ? `${new Intl.NumberFormat('pt-BR').format(engineStats.nps)} nós/s`
     : '— nós/s';
   const applyAnalysisMode = (mode: 'quick' | 'deep') => {
-    const nextDepth = mode === 'quick' ? 18 : 30;
-    const nextMultipv = mode === 'quick' ? 1 : 3;
+    const nextDepth = mode === 'quick' ? 18 : 40;
+    const nextMultipv = 1;
     setAnalysisMode(mode);
     setDepth(nextDepth);
     setMultipv(nextMultipv);
@@ -530,7 +533,7 @@ export default function AnalysisPage({ active }: { active: boolean }) {
               className={`depth-option ${analysisMode === 'deep' ? 'active' : ''}`}
               onClick={() => applyAnalysisMode('deep')}
             >
-              Análise profunda · d30
+              Análise profunda · d40
             </button>
           </div>
           <div className="mb-3">
@@ -544,7 +547,7 @@ export default function AnalysisPage({ active }: { active: boolean }) {
                   setAnalysisMode(
                     depth === 18 && nextMultipv === 1
                       ? 'quick'
-                      : depth === 30 && nextMultipv === 3 ? 'deep' : 'custom',
+                      : depth === 40 && nextMultipv === 1 ? 'deep' : 'custom',
                   );
                   setEngineStats({ depth: 0 });
                 }}
@@ -565,7 +568,7 @@ export default function AnalysisPage({ active }: { active: boolean }) {
                   setAnalysisMode(
                     option.depth === 18 && multipv === 1
                       ? 'quick'
-                      : option.depth === 30 && multipv === 3 ? 'deep' : 'custom',
+                      : option.depth === 40 && multipv === 1 ? 'deep' : 'custom',
                   );
                   setEngineStats({ depth: 0 });
                 }}

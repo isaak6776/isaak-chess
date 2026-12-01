@@ -24,7 +24,7 @@ import {
 import { uciMovesToSan, type AnalysisMove } from '../analysis/analysisModel';
 import { coachCommentary, type CoachStyle } from './reviewCoach';
 
-const DEPTHS = [8, 14, 18, 20, 25, 30, 35] as const;
+const DEPTHS = [8, 14, 18, 20, 25, 30, 35, 40, 45, 50] as const;
 
 function scoreLabel(position: PositionReview | undefined): string {
   const line = position?.evaluation;
@@ -196,8 +196,8 @@ export default function ReviewPage({
   const loadCurrentPgn = () => startReview(pgnText);
 
   const chooseAnalysisMode = (mode: 'quick' | 'deep') => {
-    const nextDepth = mode === 'quick' ? 18 : 30;
-    const nextMultipv = mode === 'quick' ? 1 : 3;
+    const nextDepth = mode === 'quick' ? 18 : 40;
+    const nextMultipv = 1;
     setAnalysisMode(mode);
     setDepth(nextDepth);
     setMultipv(nextMultipv);
@@ -336,7 +336,7 @@ export default function ReviewPage({
                   className={analysisMode === 'deep' ? 'active' : ''}
                   onClick={() => chooseAnalysisMode('deep')}
                 >
-                  Análise profunda · d30
+                  Análise profunda · d40
                 </button>
               </div>
               <label className="engine-setting">
@@ -349,7 +349,7 @@ export default function ReviewPage({
                     setAnalysisMode(
                       depth === 18 && nextMultipv === 1
                         ? 'quick'
-                        : depth === 30 && nextMultipv === 3 ? 'deep' : 'custom',
+                        : depth === 40 && nextMultipv === 1 ? 'deep' : 'custom',
                     );
                   }}
                 >
@@ -369,7 +369,7 @@ export default function ReviewPage({
                         setAnalysisMode(
                           option === 18 && multipv === 1
                             ? 'quick'
-                            : option === 30 && multipv === 3 ? 'deep' : 'custom',
+                            : option === 40 && multipv === 1 ? 'deep' : 'custom',
                         );
                       }}
                     >

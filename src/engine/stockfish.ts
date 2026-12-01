@@ -1,3 +1,10 @@
+import { botStrengthForElo, type BotStrengthProfile } from './botStrength.ts';
+import {
+  choosePersonalityCandidate,
+  type PersonalityBotId,
+  type PersonalityCandidate,
+} from './personalityBots.ts';
+
 export type EngineState = 'loading' | 'ready' | 'thinking' | 'error';
 
 type EngineListener = (state: EngineState, message?: string) => void;
@@ -6,6 +13,15 @@ type BestMoveListener = (move: string) => void;
 interface SearchRequest {
   fen: string;
   level: number;
+  bot?: {
+    id: PersonalityBotId;
+    strength: BotStrengthProfile;
+  };
+}
+
+interface UciCandidate extends PersonalityCandidate {
+  depth: number;
+  multipv: number;
 }
 
 export class StockfishEngine {
@@ -16,6 +32,9 @@ export class StockfishEngine {
   private pendingSearch = false;
   private ignoreCurrentResult = false;
   private queuedSearch: SearchRequest | null = null;
+  private currentSearch: SearchRequest | null = null;
+  private readonly uciOptions = new Set<string>();
+  private readonly candidates = new Map<number, UciCandidate>();
 
   constructor(onState: EngineListener, onBestMove: BestMoveListener) {
     this.onState = onState;
@@ -33,7 +52,18 @@ export class StockfishEngine {
   }
 
   private handleMessage(message: string): void {
-    if (message === 'uciok') {
+    if (message.startsWith('option name ')) {
+      const optionName = message.slice('option name '.length).split(/\s+/, 1)[0];
+      if (optionName) this.uciOptions.add(optionName);
+    } else if (message.startsWith('info ')) {
+      if (this.currentSearch?.bot) {
+        const candidate = this.parseCandidate(message);
+        const previous = candidate ? this.candidates.get(candidate.multipv) : undefined;
+        if (candidate && (!previous || candidate.depth >= previous.depth)) {
+          this.candidates.set(candidate.multipv, candidate);
+        }
+      }
+    } else if (message === 'uciok') {
       this.worker.postMessage('isready');
     } else if (message === 'readyok') {
       this.isReady = true;
@@ -46,6 +76,8 @@ export class StockfishEngine {
       }
     } else if (message.startsWith('bestmove ')) {
       const move = message.split(/\s+/)[1];
+      const completedSearch = this.currentSearch;
+      this.currentSearch = null;
       this.pendingSearch = false;
       const ignoreResult = this.ignoreCurrentResult;
       this.ignoreCurrentResult = false;
@@ -54,27 +86,100 @@ export class StockfishEngine {
         this.queuedSearch = null;
         this.beginSearch(request);
       } else {
-        if (!ignoreResult && move && move !== '(none)') this.onBestMove(move);
+        if (!ignoreResult && move && move !== '(none)') {
+          const personalityMove = completedSearch?.bot
+            ? this.chooseCandidate(completedSearch, move)
+            : null;
+          this.onBestMove(personalityMove ?? move);
+        }
+        this.candidates.clear();
         this.onState('ready');
       }
     }
   }
 
-  private beginSearch({ fen, level }: SearchRequest): void {
+  private parseCandidate(message: string): UciCandidate | undefined {
+    const fields = message.split(/\s+/);
+    const depthIndex = fields.indexOf('depth');
+    const multipvIndex = fields.indexOf('multipv');
+    const scoreIndex = fields.indexOf('score');
+    const pvIndex = fields.indexOf('pv');
+    if (depthIndex < 0 || scoreIndex < 0 || pvIndex < 0) return undefined;
+    const depth = Number(fields[depthIndex + 1]);
+    const multipv = multipvIndex < 0 ? 1 : Number(fields[multipvIndex + 1]);
+    const scoreType = fields[scoreIndex + 1];
+    const score = Number(fields[scoreIndex + 2]);
+    const move = fields[pvIndex + 1];
+    if (
+      !Number.isInteger(depth) ||
+      !Number.isInteger(multipv) ||
+      !Number.isFinite(score) ||
+      (scoreType !== 'cp' && scoreType !== 'mate') ||
+      !move
+    ) {
+      return undefined;
+    }
+    return { depth, multipv, scoreType, score, move };
+  }
+
+  private chooseCandidate(request: SearchRequest, engineMove: string): string | null {
+    if (!request.bot) return null;
+    const currentDepth = Math.max(...[...this.candidates.values()].map(({ depth }) => depth));
+    if (!Number.isFinite(currentDepth)) return null;
+    const currentLines = [...this.candidates.values()].filter(
+      (candidate) => candidate.depth >= currentDepth - 1,
+    );
+    return choosePersonalityCandidate(
+      request.fen,
+      currentLines,
+      request.bot.id,
+      request.bot.strength.styleToleranceCp,
+      engineMove,
+    );
+  }
+
+  private beginSearch(request: SearchRequest): void {
+    const { fen, level } = request;
     if (!this.isReady) return;
     this.pendingSearch = true;
+    this.currentSearch = request;
+    this.candidates.clear();
     this.onState('thinking');
-    this.worker.postMessage(`setoption name Skill Level value ${level}`);
+    const supportsLimitStrength = this.uciOptions.has('UCI_LimitStrength');
+    const supportsElo = this.uciOptions.has('UCI_Elo');
+    const useUciElo = Boolean(
+      request.bot?.strength.usesUciElo && supportsLimitStrength && supportsElo,
+    );
+    if (supportsLimitStrength) {
+      this.worker.postMessage(`setoption name UCI_LimitStrength value ${useUciElo}`);
+    }
+    if (useUciElo && request.bot) {
+      this.worker.postMessage(`setoption name UCI_Elo value ${request.bot.strength.elo}`);
+    }
+    const skillLevel = request.bot
+      ? useUciElo ? 20 : request.bot.strength.fallbackSkillLevel
+      : level;
+    this.worker.postMessage(`setoption name Skill Level value ${skillLevel}`);
+    this.worker.postMessage(`setoption name MultiPV value ${request.bot ? 3 : 1}`);
     this.worker.postMessage(`position fen ${fen}`);
-    if (level === 20) {
+    if (useUciElo && request.bot) {
+      this.worker.postMessage(`go movetime ${request.bot.strength.moveTimeMs}`);
+    } else if (request.bot) {
+      this.worker.postMessage(`go depth ${request.bot.strength.fallbackDepth}`);
+    } else if (level === 20) {
       this.worker.postMessage('go movetime 5000');
     } else {
       this.worker.postMessage(`go depth ${Math.min(10 + Math.floor(level / 2), 20)}`);
     }
   }
 
-  search(fen: string, level: number, legalMoves: readonly string[] = []): void {
-    if (level === 0) {
+  search(
+    fen: string,
+    level: number,
+    legalMoves: readonly string[] = [],
+    bot?: { id: PersonalityBotId; elo: number },
+  ): void {
+    if (level === 0 && !bot) {
       this.queuedSearch = null;
       if (this.pendingSearch) {
         this.ignoreCurrentResult = true;
@@ -85,7 +190,11 @@ export class StockfishEngine {
       return;
     }
 
-    const request = { fen, level };
+    const request: SearchRequest = {
+      fen,
+      level,
+      ...(bot ? { bot: { id: bot.id, strength: botStrengthForElo(bot.elo) } } : {}),
+    };
     if (!this.isReady || this.pendingSearch) {
       this.queuedSearch = request;
       if (this.pendingSearch && !this.ignoreCurrentResult) {

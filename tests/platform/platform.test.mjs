@@ -19,6 +19,7 @@ import {
   updateProfile,
 } from '../../src/platform/accountStore.ts';
 import {
+  choosePersonalityCandidate,
   choosePersonalityMove,
   PERSONALITY_BOTS,
 } from '../../src/engine/personalityBots.ts';
@@ -184,4 +185,26 @@ test('bot styles produce their advertised attacking, positional, strategic, and 
   assert.equal(choosePersonalityMove(queenCaptureFen, queenCaptureMoves, 'queenai'), 'd1d2');
   assert.equal(choosePersonalityMove(queenCaptureFen, queenCaptureMoves, 'king-zero'), 'd1d2');
   assert.notEqual(choosePersonalityMove(queenCaptureFen, queenCaptureMoves, 'pawnbot'), 'd1d2');
+});
+
+test('personality preference stays within the Stockfish centipawn margin', () => {
+  const fen = '4k3/8/8/8/2Q5/8/8/4K3 w - - 0 1';
+  const candidates = [
+    { move: 'e1e2', scoreType: 'cp', score: 0 },
+    { move: 'c4c6', scoreType: 'cp', score: -10 },
+    { move: 'c4b5', scoreType: 'cp', score: -100 },
+  ];
+
+  assert.equal(
+    choosePersonalityCandidate(fen, candidates, 'knightx', 10, 'e1e2'),
+    'c4c6',
+  );
+  assert.equal(
+    choosePersonalityCandidate(fen, candidates, 'knightx', 5, 'e1e2'),
+    'e1e2',
+  );
+  assert.equal(
+    choosePersonalityCandidate(fen, candidates, 'knightx', 10, 'c4b5'),
+    null,
+  );
 });
