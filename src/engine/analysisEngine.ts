@@ -1,46 +1,98 @@
+import { cacheAnalysis, getCachedAnalysis, type CachedAnalysisLine } from './analysisCache';
+import {
+  createFullStockfishWorker,
+  stockfishRuntimeLabel,
+  type StockfishWorkerRuntime,
+} from './stockfishRuntime';
+
 export type AnalysisEngineState = 'loading' | 'ready' | 'analyzing' | 'error';
 
-export interface EngineVariation {
+export interface EngineVariation extends CachedAnalysisLine {
+  nodes?: number;
+  nps?: number;
+  seldepth?: number;
+}
+
+export interface EngineSearchStats {
   depth: number;
-  multipv: number;
-  scoreType: 'cp' | 'mate';
-  score: number;
-  pv: string[];
+  nodes?: number;
+  nps?: number;
 }
 
 interface SearchRequest {
   fen: string;
   depth: number;
+  multipv: 1 | 3;
 }
 
 type StateListener = (state: AnalysisEngineState, message?: string) => void;
 type VariationsListener = (variations: EngineVariation[]) => void;
+type StatsListener = (stats: EngineSearchStats) => void;
 
 export class StockfishAnalysisEngine {
+  private readonly runtime: StockfishWorkerRuntime;
   private readonly worker: Worker;
+  private readonly onState: StateListener;
+  private readonly onVariations: VariationsListener;
+  private readonly onStats: StatsListener;
   private ready = false;
   private searching = false;
   private ignoreCurrentSearch = false;
   private queuedSearch: SearchRequest | null = null;
+  private activeSearch: SearchRequest | null = null;
+  private engineName = '';
   private readonly variations = new Map<number, EngineVariation>();
 
   constructor(
-    private readonly onState: StateListener,
-    private readonly onVariations: VariationsListener,
+    onState: StateListener,
+    onVariations: VariationsListener,
+    onStats: StatsListener = () => {},
   ) {
-    this.worker = new Worker(`${import.meta.env.BASE_URL}engine/stockfish-19-lite-single.js`);
+    this.onState = onState;
+    this.onVariations = onVariations;
+    this.onStats = onStats;
+    this.runtime = createFullStockfishWorker();
+    this.worker = this.runtime.worker;
     this.worker.onmessage = (event: MessageEvent<unknown>) => {
       if (typeof event.data === 'string') this.handleMessage(event.data);
     };
     this.worker.onerror = () => {
-      this.onState('error', 'Não foi possível iniciar o Stockfish para análise.');
+      this.fail('Não foi possível iniciar o Stockfish Full para análise.');
     };
     this.worker.postMessage('uci');
   }
 
+  get runtimeInfo(): string {
+    return this.engineName
+      ? stockfishRuntimeLabel(this.runtime, this.engineName)
+      : 'Stockfish 19 Full · NNUE';
+  }
+
+  private fail(message: string): void {
+    this.ready = false;
+    this.searching = false;
+    this.queuedSearch = null;
+    this.activeSearch = null;
+    this.worker.terminate();
+    this.onState('error', message);
+  }
+
   private handleMessage(message: string): void {
+    if (message.startsWith('id name ')) {
+      this.engineName = message.slice('id name '.length).trim();
+      return;
+    }
+
     if (message === 'uciok') {
-      this.worker.postMessage('setoption name MultiPV value 3');
+      if (!this.engineName.toLowerCase().startsWith('stockfish')) {
+        this.fail('O worker respondeu, mas não foi possível verificar a identidade do Stockfish.');
+        return;
+      }
+      this.worker.postMessage(`setoption name Hash value ${this.runtime.hashMb}`);
+      if (this.runtime.threaded) {
+        this.worker.postMessage(`setoption name Threads value ${this.runtime.threads}`);
+      }
+      this.worker.postMessage('setoption name MultiPV value 1');
       this.worker.postMessage('isready');
       return;
     }
@@ -52,7 +104,7 @@ export class StockfishAnalysisEngine {
         this.queuedSearch = null;
         this.beginSearch(nextSearch);
       } else {
-        this.onState('ready');
+        this.onState('ready', this.runtimeInfo);
       }
       return;
     }
@@ -62,19 +114,33 @@ export class StockfishAnalysisEngine {
       if (variation) {
         this.variations.set(variation.multipv, variation);
         this.onVariations([...this.variations.values()].sort((a, b) => a.multipv - b.multipv));
+        if (variation.multipv === 1) {
+          this.onStats({
+            depth: variation.depth,
+            ...(variation.nodes === undefined ? {} : { nodes: variation.nodes }),
+            ...(variation.nps === undefined ? {} : { nps: variation.nps }),
+          });
+        }
       }
       return;
     }
 
     if (message.startsWith('bestmove ')) {
       this.searching = false;
+      const completedSearch = this.activeSearch;
+      this.activeSearch = null;
+      const ignoreResult = this.ignoreCurrentSearch;
       this.ignoreCurrentSearch = false;
+      if (!ignoreResult && completedSearch) {
+        const lines = [...this.variations.values()].sort((a, b) => a.multipv - b.multipv);
+        cacheAnalysis(completedSearch.fen, completedSearch.depth, completedSearch.multipv, lines);
+      }
       if (this.queuedSearch) {
         const nextSearch = this.queuedSearch;
         this.queuedSearch = null;
         this.beginSearch(nextSearch);
       } else {
-        this.onState('ready');
+        this.onState('ready', this.runtimeInfo);
       }
     }
   }
@@ -91,11 +157,20 @@ export class StockfishAnalysisEngine {
     const multipv = multipvIndex < 0 ? 1 : Number(fields[multipvIndex + 1]);
     const scoreType = fields[scoreIndex + 1];
     const score = Number(fields[scoreIndex + 2]);
+    const nodesIndex = fields.indexOf('nodes');
+    const npsIndex = fields.indexOf('nps');
+    const seldepthIndex = fields.indexOf('seldepth');
+    const nodes = nodesIndex < 0 ? undefined : Number(fields[nodesIndex + 1]);
+    const nps = npsIndex < 0 ? undefined : Number(fields[npsIndex + 1]);
+    const seldepth = seldepthIndex < 0 ? undefined : Number(fields[seldepthIndex + 1]);
     if (
       !Number.isInteger(depth) ||
       !Number.isInteger(multipv) ||
       !Number.isFinite(score) ||
-      (scoreType !== 'cp' && scoreType !== 'mate')
+      (scoreType !== 'cp' && scoreType !== 'mate') ||
+      (nodes !== undefined && !Number.isFinite(nodes)) ||
+      (nps !== undefined && !Number.isFinite(nps)) ||
+      (seldepth !== undefined && !Number.isInteger(seldepth))
     ) {
       return undefined;
     }
@@ -106,6 +181,9 @@ export class StockfishAnalysisEngine {
       scoreType,
       score,
       pv: fields.slice(pvIndex + 1),
+      ...(nodes === undefined ? {} : { nodes }),
+      ...(nps === undefined ? {} : { nps }),
+      ...(seldepth === undefined ? {} : { seldepth }),
     };
   }
 
@@ -114,16 +192,25 @@ export class StockfishAnalysisEngine {
       this.queuedSearch = request;
       return;
     }
+    const cached = getCachedAnalysis(request.fen, request.depth, request.multipv);
+    if (cached) {
+      this.variations.clear();
+      this.onVariations(cached);
+      this.onState('ready', `${this.runtimeInfo} · cache`);
+      return;
+    }
     this.variations.clear();
+    this.activeSearch = request;
     this.onVariations([]);
-    this.searching = true;
-    this.onState('analyzing');
+    this.worker.postMessage(`setoption name MultiPV value ${request.multipv}`);
     this.worker.postMessage(`position fen ${request.fen}`);
+    this.searching = true;
+    this.onState('analyzing', this.runtimeInfo);
     this.worker.postMessage(`go depth ${request.depth}`);
   }
 
-  analyze(fen: string, depth: number): void {
-    const request = { fen, depth };
+  analyze(fen: string, depth: number, multipv: 1 | 3 = 1): void {
+    const request = { fen, depth, multipv };
     if (!this.ready) {
       this.queuedSearch = request;
       return;
@@ -145,7 +232,7 @@ export class StockfishAnalysisEngine {
       this.ignoreCurrentSearch = true;
       this.worker.postMessage('stop');
     } else if (!this.searching) {
-      this.onState('ready');
+      this.onState('ready', this.runtimeInfo);
     }
   }
 
@@ -153,4 +240,3 @@ export class StockfishAnalysisEngine {
     this.worker.terminate();
   }
 }
-

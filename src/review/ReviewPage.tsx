@@ -16,11 +16,15 @@ import {
   type ReviewedMove,
   type SavedGame,
 } from './reviewModel';
-import { StockfishReviewEngine, type ReviewEngineState } from './reviewEngine';
+import {
+  StockfishReviewEngine,
+  type ReviewEngineState,
+  type ReviewSearchStats,
+} from './reviewEngine';
 import { uciMovesToSan, type AnalysisMove } from '../analysis/analysisModel';
 import { coachCommentary, type CoachStyle } from './reviewCoach';
 
-const DEPTH = 16;
+const DEPTHS = [8, 14, 18, 20, 25, 30, 35] as const;
 
 function scoreLabel(position: PositionReview | undefined): string {
   const line = position?.evaluation;
@@ -64,7 +68,11 @@ export default function ReviewPage({
   reviewRequest: { id: number; pgn: string } | null;
 }) {
   const engine = useRef<StockfishReviewEngine | null>(null);
-  const pendingReview = useRef<{ positions: PositionReview[]; depth: number } | null>(null);
+  const pendingReview = useRef<{
+    positions: PositionReview[];
+    depth: number;
+    multipv: 1 | 3;
+  } | null>(null);
   const [pgnText, setPgnText] = useState('');
   const [importedPgn, setImportedPgn] = useState('');
   const [positions, setPositions] = useState<PositionReview[]>([]);
@@ -72,8 +80,13 @@ export default function ReviewPage({
   const [selectedPly, setSelectedPly] = useState(0);
   const [coachStyle, setCoachStyle] = useState<CoachStyle>('analytical');
   const [voiceState, setVoiceState] = useState<'idle' | 'speaking' | 'unavailable'>('idle');
+  const [analysisMode, setAnalysisMode] = useState<'quick' | 'deep' | 'custom'>('quick');
+  const [depth, setDepth] = useState(18);
+  const [multipv, setMultipv] = useState<1 | 3>(1);
   const [engineState, setEngineState] = useState<ReviewEngineState>('ready');
   const [progress, setProgress] = useState({ completed: 0, total: 0 });
+  const [engineStats, setEngineStats] = useState<ReviewSearchStats | null>(null);
+  const [engineInfo, setEngineInfo] = useState('');
   const [error, setError] = useState('');
 
   const selectedMove = reviewMoves.find((review) => review.ply === selectedPly);
@@ -93,6 +106,7 @@ export default function ReviewPage({
       (state, detail) => {
         setEngineState(state);
         if (state === 'error') setError(detail ?? 'Stockfish não está disponível.');
+        else if (detail) setEngineInfo(detail);
       },
       (index, lines) => {
         setPositions((current) =>
@@ -107,12 +121,13 @@ export default function ReviewPage({
         );
       },
       (completed, total) => setProgress({ completed, total }),
+      setEngineStats,
     );
     engine.current = reviewEngine;
     if (pendingReview.current) {
       const request = pendingReview.current;
       pendingReview.current = null;
-      reviewEngine.start(request.positions, request.depth);
+      reviewEngine.start(request.positions, request.depth, request.multipv);
     }
     return () => {
       reviewEngine.destroy();
@@ -165,10 +180,11 @@ export default function ReviewPage({
       setProgress({ completed: 0, total: nextPositions.length });
       setEngineState('analyzing');
       setError('');
+      setEngineStats(null);
       if (engine.current) {
-        engine.current.start(nextPositions, DEPTH);
+        engine.current.start(nextPositions, depth, multipv);
       } else {
-        pendingReview.current = { positions: nextPositions, depth: DEPTH };
+        pendingReview.current = { positions: nextPositions, depth, multipv };
       }
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : 'Não foi possível iniciar a revisão.');
@@ -178,6 +194,14 @@ export default function ReviewPage({
   const loadSavedGame = (saved: SavedGame) => startReview(saved.pgn);
 
   const loadCurrentPgn = () => startReview(pgnText);
+
+  const chooseAnalysisMode = (mode: 'quick' | 'deep') => {
+    const nextDepth = mode === 'quick' ? 18 : 30;
+    const nextMultipv = mode === 'quick' ? 1 : 3;
+    setAnalysisMode(mode);
+    setDepth(nextDepth);
+    setMultipv(nextMultipv);
+  };
 
   const speakSelectedMove = () => {
     if (!selectedMove || typeof window === 'undefined' || !('speechSynthesis' in window)) {
@@ -258,6 +282,15 @@ export default function ReviewPage({
   const whiteWins = result === '1-0';
   const blackWins = result === '0-1';
   const completedSummary = reviewMoves.length > 0 && engineState === 'complete';
+  const formattedNps = engineStats?.nps
+    ? `${new Intl.NumberFormat('pt-BR').format(engineStats.nps)} nós/s`
+    : '— nós/s';
+  const cancelReview = () => {
+    pendingReview.current = null;
+    engine.current?.stop();
+    setEngineState('ready');
+    setEngineStats(null);
+  };
 
   return (
     <section className={`${active ? '' : 'hidden'} review-page mx-auto max-w-7xl px-4 py-6 sm:px-8`}>
@@ -268,17 +301,13 @@ export default function ReviewPage({
             Relatório de desempenho calculado com Stockfish.
           </p>
         </div>
-        {progress.total > 0 && engineState === 'analyzing' && (
+        {progress.total > 0 && (engineState === 'analyzing' || engineState === 'paused') && (
           <div className="review-progress">
-            Analisando {progress.completed} / {progress.total} posições
-            <button
-              onClick={() => {
-                pendingReview.current = null;
-                engine.current?.stop();
-              }}
-            >
-              Parar
-            </button>
+            {progress.completed} / {progress.total} posições
+            {engineState === 'analyzing'
+              ? <button onClick={() => engine.current?.pause()}>Pausar</button>
+              : <button onClick={() => engine.current?.resume()}>Retomar</button>}
+            <button onClick={cancelReview}>Cancelar</button>
           </div>
         )}
       </header>
@@ -295,6 +324,61 @@ export default function ReviewPage({
               onChange={(event) => setPgnText(event.target.value)}
               placeholder="Cole a partida PGN que deseja revisar"
             />
+            <div className="review-engine-options">
+              <div className="review-mode-buttons">
+                <button
+                  className={analysisMode === 'quick' ? 'active' : ''}
+                  onClick={() => chooseAnalysisMode('quick')}
+                >
+                  Análise rápida · d18
+                </button>
+                <button
+                  className={analysisMode === 'deep' ? 'active' : ''}
+                  onClick={() => chooseAnalysisMode('deep')}
+                >
+                  Análise profunda · d30
+                </button>
+              </div>
+              <label className="engine-setting">
+                MultiPV
+                <select
+                  value={multipv}
+                  onChange={(event) => {
+                    const nextMultipv = Number(event.target.value) as 1 | 3;
+                    setMultipv(nextMultipv);
+                    setAnalysisMode(
+                      depth === 18 && nextMultipv === 1
+                        ? 'quick'
+                        : depth === 30 && nextMultipv === 3 ? 'deep' : 'custom',
+                    );
+                  }}
+                >
+                  <option value={1}>1 · velocidade</option>
+                  <option value={3}>3 · comparação</option>
+                </select>
+              </label>
+              <div className="review-depth-options">
+                <span>Profundidade máxima</span>
+                <div>
+                  {DEPTHS.map((option) => (
+                    <button
+                      key={option}
+                      className={depth === option ? 'active' : ''}
+                      onClick={() => {
+                        setDepth(option);
+                        setAnalysisMode(
+                          option === 18 && multipv === 1
+                            ? 'quick'
+                            : option === 30 && multipv === 3 ? 'deep' : 'custom',
+                        );
+                      }}
+                    >
+                      d{option}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            </div>
             <div className="mt-2 flex flex-wrap gap-2">
               <button className="analysis-small-button" onClick={loadCurrentPgn}>Analisar partida</button>
               <label className="analysis-small-button cursor-pointer">
@@ -370,7 +454,7 @@ export default function ReviewPage({
           {completedSummary && (
             <p className="review-method-note">
               Estimativa baseada na perda média de avaliação por lance. Stockfish analisou cada posição
-              localmente com limite solicitado d{DEPTH}; não é uma medida de certeza e pode variar com
+              localmente com limite solicitado d{depth}; não é uma medida de certeza e pode variar com
               a posição, o dispositivo e a versão do motor.
             </p>
           )}
@@ -573,12 +657,18 @@ export default function ReviewPage({
                   {engineState === 'error'
                     ? 'Não foi possível analisar a partida com Stockfish.'
                     : engineState === 'complete'
-                      ? `Análise concluída · limite solicitado d${DEPTH}`
+                      ? `Análise concluída · profundidade solicitada d${depth}`
                       : engineState === 'analyzing'
-                        ? `Stockfish analisando posição ${progress.completed + 1} de ${progress.total} · limite d${DEPTH}`
-                        : 'Carregue uma partida para começar.'}
+                        ? `Stockfish analisando posição ${progress.completed + 1} de ${progress.total} · profundidade solicitada d${depth}`
+                        : engineState === 'paused'
+                          ? 'Análise pausada. Retome para continuar de onde parou.'
+                          : 'Carregue uma partida para começar.'}
                 </p>
-                {engineState === 'analyzing' && (
+                {engineInfo && <p className="review-engine-runtime">{engineInfo}</p>}
+                <p className="review-engine-stats">
+                  Profundidade atual: {engineStats?.depth ?? '—'} · {formattedNps}
+                </p>
+                {(engineState === 'analyzing' || engineState === 'paused') && (
                   <div className="review-progress-track">
                     <span style={{ width: `${progress.total ? progress.completed / progress.total * 100 : 0}%` }} />
                   </div>
