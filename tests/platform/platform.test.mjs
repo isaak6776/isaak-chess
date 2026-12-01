@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { webcrypto } from 'node:crypto';
+import { Chess } from 'chess.js';
 import {
   ACCOUNT_REMEMBER_KEY,
   ACCOUNT_SESSION_KEY,
@@ -144,11 +145,43 @@ test('account creation, remember choice, private profile fields, and Elo records
 
 test('personality bots select only legal moves and express distinct move preferences', () => {
   const fen = 'rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1';
-  const legalMoves = ['e2e4', 'd2d4', 'g1f3', 'b1c3', 'a2a3', 'h2h3'];
+  const legalMoves = new Chess(fen).moves({ verbose: true }).map(
+    (move) => `${move.from}${move.to}${move.promotion ?? ''}`,
+  );
   const selected = PERSONALITY_BOTS.map((bot) =>
     choosePersonalityMove(fen, legalMoves, bot.id),
   );
   assert.ok(selected.every((move) => move && legalMoves.includes(move)));
   assert.ok(new Set(selected).size > 1);
   assert.equal(choosePersonalityMove(fen, [], 'king-zero'), null);
+});
+
+test('bot styles produce their advertised attacking, positional, strategic, and tactical choices', () => {
+  const legalUci = (fen) => new Chess(fen).moves({ verbose: true }).map(
+    (move) => `${move.from}${move.to}${move.promotion ?? ''}`,
+  );
+
+  const openingFen = 'rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1';
+  const positionalMove = choosePersonalityMove(openingFen, legalUci(openingFen), 'bishopmind');
+  assert.ok(['b1c3', 'g1f3', 'e2e4', 'd2d4'].includes(positionalMove));
+
+  const checkFen = '4k3/8/8/8/2Q5/8/8/4K3 w - - 0 1';
+  const aggressiveMove = choosePersonalityMove(checkFen, legalUci(checkFen), 'knightx');
+  const afterAttack = new Chess(checkFen);
+  afterAttack.move({
+    from: aggressiveMove.slice(0, 2),
+    to: aggressiveMove.slice(2, 4),
+    promotion: aggressiveMove[4] ?? 'q',
+  });
+  assert.equal(afterAttack.isCheck(), true);
+
+  const castleFen = 'r3k2r/pppppppp/8/8/8/8/PPPPPPPP/R3K2R w KQkq - 0 1';
+  const strategicMove = choosePersonalityMove(castleFen, legalUci(castleFen), 'rookmaster');
+  assert.ok(['e1c1', 'e1g1'].includes(strategicMove));
+
+  const queenCaptureFen = '4k3/8/8/8/8/8/3q4/3QK3 w - - 0 1';
+  const queenCaptureMoves = legalUci(queenCaptureFen);
+  assert.equal(choosePersonalityMove(queenCaptureFen, queenCaptureMoves, 'queenai'), 'd1d2');
+  assert.equal(choosePersonalityMove(queenCaptureFen, queenCaptureMoves, 'king-zero'), 'd1d2');
+  assert.notEqual(choosePersonalityMove(queenCaptureFen, queenCaptureMoves, 'pawnbot'), 'd1d2');
 });
