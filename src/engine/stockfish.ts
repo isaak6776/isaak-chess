@@ -3,16 +3,25 @@ export type EngineState = 'loading' | 'ready' | 'thinking' | 'error';
 type EngineListener = (state: EngineState, message?: string) => void;
 type BestMoveListener = (move: string) => void;
 
+interface SearchRequest {
+  fen: string;
+  level: number;
+}
+
 export class StockfishEngine {
   private readonly worker: Worker;
+  private readonly onState: EngineListener;
+  private readonly onBestMove: BestMoveListener;
   private isReady = false;
   private pendingSearch = false;
+  private ignoreCurrentResult = false;
+  private queuedSearch: SearchRequest | null = null;
 
-  constructor(
-    private readonly onState: EngineListener,
-    private readonly onBestMove: BestMoveListener,
-  ) {
-    this.worker = new Worker(`${import.meta.env.BASE_URL}engine/stockfish-19-lite-single.js`);
+  constructor(onState: EngineListener, onBestMove: BestMoveListener) {
+    this.onState = onState;
+    this.onBestMove = onBestMove;
+    const baseUrl = import.meta.env?.BASE_URL ?? './';
+    this.worker = new Worker(`${baseUrl}engine/stockfish-19-lite-single.js`);
     this.worker.onmessage = (event: MessageEvent<unknown>) => {
       if (typeof event.data !== 'string') return;
       this.handleMessage(event.data);
@@ -28,23 +37,31 @@ export class StockfishEngine {
       this.worker.postMessage('isready');
     } else if (message === 'readyok') {
       this.isReady = true;
-      this.onState('ready');
+      if (this.queuedSearch) {
+        const request = this.queuedSearch;
+        this.queuedSearch = null;
+        this.beginSearch(request);
+      } else {
+        this.onState('ready');
+      }
     } else if (message.startsWith('bestmove ')) {
       const move = message.split(/\s+/)[1];
       this.pendingSearch = false;
-      if (move && move !== '(none)') this.onBestMove(move);
-      this.onState('ready');
+      const ignoreResult = this.ignoreCurrentResult;
+      this.ignoreCurrentResult = false;
+      if (this.queuedSearch) {
+        const request = this.queuedSearch;
+        this.queuedSearch = null;
+        this.beginSearch(request);
+      } else {
+        if (!ignoreResult && move && move !== '(none)') this.onBestMove(move);
+        this.onState('ready');
+      }
     }
   }
 
-  search(fen: string, level: number, legalMoves: readonly string[] = []): void {
-    if (level === 0) {
-      const move = legalMoves[Math.floor(Math.random() * legalMoves.length)];
-      if (move) this.onBestMove(move);
-      return;
-    }
-
-    if (!this.isReady || this.pendingSearch) return;
+  private beginSearch({ fen, level }: SearchRequest): void {
+    if (!this.isReady) return;
     this.pendingSearch = true;
     this.onState('thinking');
     this.worker.postMessage(`setoption name Skill Level value ${level}`);
@@ -56,9 +73,38 @@ export class StockfishEngine {
     }
   }
 
+  search(fen: string, level: number, legalMoves: readonly string[] = []): void {
+    if (level === 0) {
+      this.queuedSearch = null;
+      if (this.pendingSearch) {
+        this.ignoreCurrentResult = true;
+        this.worker.postMessage('stop');
+      }
+      const move = legalMoves[Math.floor(Math.random() * legalMoves.length)];
+      if (move) this.onBestMove(move);
+      return;
+    }
+
+    const request = { fen, level };
+    if (!this.isReady || this.pendingSearch) {
+      this.queuedSearch = request;
+      if (this.pendingSearch && !this.ignoreCurrentResult) {
+        this.ignoreCurrentResult = true;
+        this.worker.postMessage('stop');
+      }
+      return;
+    }
+    this.beginSearch(request);
+  }
+
   stop(): void {
-    this.worker.postMessage('stop');
-    this.pendingSearch = false;
+    this.queuedSearch = null;
+    if (this.pendingSearch) {
+      this.ignoreCurrentResult = true;
+      this.worker.postMessage('stop');
+    } else {
+      this.onState(this.isReady ? 'ready' : 'loading');
+    }
   }
 
   destroy(): void {

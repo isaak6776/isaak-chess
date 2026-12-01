@@ -64,6 +64,7 @@ export default function ReviewPage({
   reviewRequest: { id: number; pgn: string } | null;
 }) {
   const engine = useRef<StockfishReviewEngine | null>(null);
+  const pendingReview = useRef<{ positions: PositionReview[]; depth: number } | null>(null);
   const [pgnText, setPgnText] = useState('');
   const [importedPgn, setImportedPgn] = useState('');
   const [positions, setPositions] = useState<PositionReview[]>([]);
@@ -108,6 +109,11 @@ export default function ReviewPage({
       (completed, total) => setProgress({ completed, total }),
     );
     engine.current = reviewEngine;
+    if (pendingReview.current) {
+      const request = pendingReview.current;
+      pendingReview.current = null;
+      reviewEngine.start(request.positions, request.depth);
+    }
     return () => {
       reviewEngine.destroy();
       if (engine.current === reviewEngine) engine.current = null;
@@ -159,7 +165,11 @@ export default function ReviewPage({
       setProgress({ completed: 0, total: nextPositions.length });
       setEngineState('analyzing');
       setError('');
-      engine.current?.start(nextPositions, DEPTH);
+      if (engine.current) {
+        engine.current.start(nextPositions, DEPTH);
+      } else {
+        pendingReview.current = { positions: nextPositions, depth: DEPTH };
+      }
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : 'Não foi possível iniciar a revisão.');
     }
@@ -261,7 +271,14 @@ export default function ReviewPage({
         {progress.total > 0 && engineState === 'analyzing' && (
           <div className="review-progress">
             Analisando {progress.completed} / {progress.total} posições
-            <button onClick={() => engine.current?.stop()}>Parar</button>
+            <button
+              onClick={() => {
+                pendingReview.current = null;
+                engine.current?.stop();
+              }}
+            >
+              Parar
+            </button>
           </div>
         )}
       </header>
