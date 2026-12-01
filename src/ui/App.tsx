@@ -9,7 +9,12 @@ import { DEFAULT_POSITION } from 'chess.js';
 import { ChessGame, type GameStatus } from '../game/chessGame';
 import { StockfishEngine, type EngineState } from '../engine/stockfish';
 import { BOT_LEVELS } from '../engine/botLevels';
-import { evaluateDrawPosition, shouldAcceptDrawOffer } from '../engine/drawOffer';
+import {
+  DRAW_OFFER_LIMIT,
+  DrawOfferGuard,
+  evaluateDrawPosition,
+  shouldAcceptDrawOffer,
+} from '../engine/drawOffer';
 import AnalysisPage from '../analysis/AnalysisPage';
 import ReviewPage from '../review/ReviewPage';
 import { exportPgn, movesForLine } from '../analysis/analysisModel';
@@ -96,6 +101,7 @@ function App() {
   const board = useRef<Api | null>(null);
   const game = useRef(initialGame.game);
   const engine = useRef<StockfishEngine | null>(null);
+  const drawOfferGuard = useRef(new DrawOfferGuard());
   const playerColor = useRef<Color>(initialGame.saved?.playerSide ?? 'white');
   const gameEnded = useRef(false);
   const selectedSquare = useRef<Key | null>(null);
@@ -444,6 +450,7 @@ function App() {
     setShowRestoredNotice(false);
     gameEnded.current = false;
     setFinalOutcome(null);
+    drawOfferGuard.current.reset();
     setDrawOfferState('idle');
     setIsEditingPosition(false);
     playerColor.current = side;
@@ -553,12 +560,15 @@ function App() {
   };
 
   const offerDraw = async () => {
-    if (gameEnded.current || game.current.isGameOver || drawOfferState === 'analyzing' || engineThinking) return;
+    if (gameEnded.current || game.current.isGameOver || engineThinking) return;
+    const requestToken = drawOfferGuard.current.begin();
+    if (requestToken === null) return;
     const fen = game.current.fen;
     const botColor = playerColor.current === 'white' ? 'b' : 'w';
     setDrawOfferState('analyzing');
     try {
       const evaluation = await evaluateDrawPosition(fen);
+      if (!drawOfferGuard.current.isCurrent(requestToken)) return;
       if (gameEnded.current || game.current.fen !== fen) {
         setDrawOfferState('idle');
         return;
@@ -581,7 +591,13 @@ function App() {
       }
     } catch (reason) {
       console.error('Não foi possível avaliar a oferta de empate.', reason);
-      setDrawOfferState('error');
+      if (drawOfferGuard.current.isCurrent(requestToken)) {
+        setDrawOfferState('error');
+      }
+    } finally {
+      if (drawOfferGuard.current.isCurrent(requestToken)) {
+        drawOfferGuard.current.finish(requestToken);
+      }
     }
   };
 
@@ -1005,11 +1021,18 @@ function App() {
               <button
                 className="edit-position-button"
                 onClick={offerDraw}
-                disabled={drawOfferState === 'analyzing' || engineThinking}
+                disabled={
+                  drawOfferGuard.current.inFlight ||
+                  drawOfferGuard.current.used >= DRAW_OFFER_LIMIT ||
+                  engineThinking
+                }
               >
                 {drawOfferState === 'analyzing'
                   ? 'Avaliando…'
-                  : engineThinking ? 'Aguarde o bot…' : 'Oferecer Empate'}
+                  : engineThinking ? 'Aguarde o bot…'
+                    : drawOfferGuard.current.used >= DRAW_OFFER_LIMIT
+                      ? 'Limite de empates atingido'
+                      : `Oferecer Empate (${drawOfferGuard.current.used}/${DRAW_OFFER_LIMIT})`}
               </button>
             </div>
           )}

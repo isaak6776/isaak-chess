@@ -6,6 +6,43 @@ export interface DrawEvaluation {
   score: number;
 }
 
+export const DRAW_OFFER_LIMIT = 3;
+
+export class DrawOfferGuard {
+  private offersUsed = 0;
+  private pendingToken: number | null = null;
+  private gameToken = 0;
+
+  begin(): number | null {
+    if (this.pendingToken !== null || this.offersUsed >= DRAW_OFFER_LIMIT) return null;
+    this.offersUsed += 1;
+    this.pendingToken = this.gameToken;
+    return this.gameToken;
+  }
+
+  isCurrent(token: number): boolean {
+    return token === this.gameToken && this.pendingToken === token;
+  }
+
+  finish(token: number): void {
+    if (this.isCurrent(token)) this.pendingToken = null;
+  }
+
+  reset(): void {
+    this.gameToken += 1;
+    this.offersUsed = 0;
+    this.pendingToken = null;
+  }
+
+  get used(): number {
+    return this.offersUsed;
+  }
+
+  get inFlight(): boolean {
+    return this.pendingToken !== null;
+  }
+}
+
 export function evaluateDrawPosition(fen: string): Promise<DrawEvaluation> {
   return new Promise((resolve, reject) => {
     const worker = new Worker(`${import.meta.env.BASE_URL}engine/stockfish-19-lite-single.js`);
