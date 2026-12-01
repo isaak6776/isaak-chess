@@ -20,7 +20,10 @@ export default function BotSelectionPage({
       <header className="platform-page-heading">
         <p className="entry-eyebrow">ESCOLHA SEU ADVERSÁRIO</p>
         <h2>Seis estilos. Um tabuleiro.</h2>
-        <p>Ratings de referência dos personagens; força e estilo variam por heurísticas próprias, não são ratings competitivos certificados.</p>
+        <p>
+          O Stockfish aplica o Elo-alvo quando disponível; o estilo só influencia entre lances próximos.
+          Ratings são estimativas e variam com o dispositivo e o tempo de busca.
+        </p>
         {profile ? (
           <div className="challenge-matchup">
             <span>Seu ELO <strong>{profile.elo}</strong></span>

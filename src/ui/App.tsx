@@ -34,7 +34,6 @@ import {
   updateBotPreference,
 } from '../platform/accountStore';
 import {
-  choosePersonalityMove,
   PERSONALITY_BOTS,
   type PersonalityBot,
   type PersonalityBotId,
@@ -249,13 +248,16 @@ function App() {
     const legalMoves = game.current.legalMoves.map(
       ({ from, to, promotion }) => `${from}${to}${promotion ?? ''}`,
     );
-    if (botId) {
-      const move = choosePersonalityMove(game.current.fen, legalMoves, botId);
-      if (move) applyEngineMove(move);
+    const personalityBot = PERSONALITY_BOTS.find((bot) => bot.id === botId);
+    if (personalityBot) {
+      engine.current?.search(game.current.fen, difficulty, legalMoves, {
+        id: personalityBot.id,
+        elo: personalityBot.elo,
+      });
       return;
     }
     engine.current?.search(game.current.fen, difficulty, legalMoves);
-  }, [applyEngineMove, selectedBotId]);
+  }, [selectedBotId]);
 
   const makeMove = useCallback(
     (from: string, to: string) => {
@@ -490,7 +492,7 @@ function App() {
   };
 
   useEffect(() => {
-    if (engineState !== 'ready' && level !== 0) return;
+    if (engineState !== 'ready' && (level !== 0 || selectedBotId !== null)) return;
     if (restoredGamePending.current) {
       restoredGamePending.current = false;
       if (
@@ -504,7 +506,7 @@ function App() {
     if (playerSide === 'black' && moveCount === 0) {
       requestBotMove(level);
     }
-  }, [engineState, level, moveCount, playerSide, requestBotMove]);
+  }, [engineState, level, moveCount, playerSide, requestBotMove, selectedBotId]);
 
   const currentTurn = game.current.turn === 'w' ? 'white' : 'black';
   const botLevel = BOT_LEVELS[level] ?? BOT_LEVELS[10];
