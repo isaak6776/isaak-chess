@@ -22,6 +22,23 @@ import {
   type GameEndReason,
   type SavedGame,
 } from '../review/reviewModel';
+import EntryScreen from '../platform/EntryScreen';
+import BotSelectionPage from '../platform/BotSelectionPage';
+import ProfilePanel from '../platform/ProfilePanel';
+import {
+  eloCategory,
+  loadSessionProfile,
+  logoutAccount,
+  recordGameResult,
+  type PlayerProfile,
+  updateBotPreference,
+} from '../platform/accountStore';
+import {
+  choosePersonalityMove,
+  PERSONALITY_BOTS,
+  type PersonalityBot,
+  type PersonalityBotId,
+} from '../engine/personalityBots';
 
 type GameResult = '1-0' | '0-1' | '1/2-1/2';
 
@@ -68,9 +85,12 @@ function restoreGame(saved: SavedGame | null): ChessGame {
 }
 
 function App() {
-  const [activePage, setActivePage] = useState<'home' | 'play' | 'analysis' | 'review'>('home');
+  const [account, setAccount] = useState<PlayerProfile | null>(() => loadSessionProfile());
+  const [guest, setGuest] = useState(false);
+  const [profileOpen, setProfileOpen] = useState(false);
+  const [activePage, setActivePage] = useState<'home' | 'play' | 'analysis' | 'review' | 'bots'>('home');
   const [initialGame] = useState(() => {
-    const saved = loadActiveGame();
+    const saved = account ? loadActiveGame() : null;
     return { saved, game: restoreGame(saved) };
   });
   const boardElement = useRef<HTMLDivElement>(null);
@@ -85,9 +105,12 @@ function App() {
   const isEditingRef = useRef(false);
   const isStandardGame = useRef(true);
   const restoredGamePending = useRef(Boolean(initialGame.saved));
-  const [completedGames, setCompletedGames] = useState<SavedGame[]>(() => loadGameHistory());
+  const [completedGames, setCompletedGames] = useState<SavedGame[]>(() => account ? loadGameHistory() : []);
   const [playerSide, setPlayerSide] = useState<Color>(initialGame.saved?.playerSide ?? 'white');
   const [level, setLevel] = useState(initialGame.saved?.level ?? 10);
+  const [selectedBotId, setSelectedBotId] = useState<PersonalityBotId | null>(
+    () => account?.preferredBotId ?? null,
+  );
   const levelRef = useRef(level);
   levelRef.current = level;
   const [engineState, setEngineState] = useState<EngineState>('loading');
@@ -109,13 +132,6 @@ function App() {
       window.clearTimeout(illegalMoveTimeout.current);
     }
     illegalMoveTimeout.current = window.setTimeout(() => setIllegalMove(false), 1800);
-  }, []);
-
-  const requestBotMove = useCallback((difficulty: number) => {
-    const legalMoves = game.current.legalMoves.map(
-      ({ from, to, promotion }) => `${from}${to}${promotion ?? ''}`,
-    );
-    engine.current?.search(game.current.fen, difficulty, legalMoves);
   }, []);
 
   const refreshBoard = useCallback(() => {
@@ -159,20 +175,33 @@ function App() {
       movesForLine(game.current.getVerboseHistory()),
     );
     const finalPgn = pgnWithResult(pgn, result);
-    if (isStandardGame.current) {
+    if (isStandardGame.current && account) {
       try {
         setCompletedGames(saveCompletedGame(finalPgn, result, termination));
       } catch (reason) {
         console.error('Não foi possível registrar o resultado da partida.', reason);
       }
+      const whiteScore: 0 | 0.5 | 1 = result === '1-0' ? 1 : result === '0-1' ? 0 : 0.5;
+      const playerScore: 0 | 0.5 | 1 = playerColor.current === 'white'
+        ? whiteScore
+        : whiteScore === 0.5 ? 0.5 : whiteScore === 1 ? 0 : 1;
+      const selectedBot = PERSONALITY_BOTS.find((bot) => bot.id === selectedBotId);
+      const configuredRating = Number(BOT_LEVELS[levelRef.current]?.elo.replace(/[^\d]/g, ''));
+      const opponentElo = selectedBot?.elo ??
+        (Number.isFinite(configuredRating) && configuredRating > 0 ? configuredRating : null);
+      try {
+        setAccount(recordGameResult(account.id, playerScore, opponentElo));
+      } catch (reason) {
+        console.error('Não foi possível atualizar o ELO da conta local.', reason);
+      }
     }
     setFinalOutcome({ title, details, result, termination, pgn: finalPgn });
     setDrawOfferState('idle');
     refreshBoard();
-  }, [refreshBoard]);
+  }, [account, refreshBoard, selectedBotId]);
 
   const persistCurrentGame = useCallback(() => {
-    if (!isStandardGame.current || gameEnded.current) return;
+    if (!account || !isStandardGame.current || gameEnded.current) return;
 
     const moves = movesForLine(game.current.getVerboseHistory());
     const pgn = moves.length > 0 ? exportPgn(DEFAULT_POSITION, moves) : '';
@@ -202,7 +231,31 @@ function App() {
     } catch (reason) {
       console.error('Não foi possível salvar a partida em andamento.', reason);
     }
-  }, [finishGame]);
+  }, [account, finishGame]);
+
+  const applyEngineMove = useCallback((move: string) => {
+    if (gameEnded.current) return;
+    const from = move.slice(0, 2);
+    const to = move.slice(2, 4);
+    const promotion = move[4] ?? 'q';
+    const result = game.current.play(from, to, promotion);
+    if (result.ok) {
+      refreshBoard();
+      persistCurrentGame();
+    }
+  }, [persistCurrentGame, refreshBoard]);
+
+  const requestBotMove = useCallback((difficulty: number, botId = selectedBotId) => {
+    const legalMoves = game.current.legalMoves.map(
+      ({ from, to, promotion }) => `${from}${to}${promotion ?? ''}`,
+    );
+    if (botId) {
+      const move = choosePersonalityMove(game.current.fen, legalMoves, botId);
+      if (move) applyEngineMove(move);
+      return;
+    }
+    engine.current?.search(game.current.fen, difficulty, legalMoves);
+  }, [applyEngineMove, selectedBotId]);
 
   const makeMove = useCallback(
     (from: string, to: string) => {
@@ -253,27 +306,16 @@ function App() {
   }, [finishGame, gameStatus, moveCount]);
 
   useEffect(() => {
-    const gameInstance = game.current;
     const stockfish = new StockfishEngine(
       setEngineState,
-      (move) => {
-        if (gameEnded.current) return;
-        const from = move.slice(0, 2);
-        const to = move.slice(2, 4);
-        const promotion = move[4] ?? 'q';
-        const result = gameInstance.play(from, to, promotion);
-        if (result.ok) {
-          refreshBoard();
-          persistCurrentGame();
-        }
-      },
+    applyEngineMove,
     );
     engine.current = stockfish;
     return () => {
       stockfish.destroy();
       engine.current = null;
     };
-  }, [persistCurrentGame, refreshBoard]);
+  }, [applyEngineMove]);
 
   useEffect(() => {
     if (!boardElement.current || activePage !== 'play') return;
@@ -392,7 +434,7 @@ function App() {
     };
   }, [activePage, eraseEditPiece, isEditingPosition, makeMove, playerSide, refreshBoard, selectedEditPiece, showIllegalMove]);
 
-  const startNewGame = (side: Color = playerSide) => {
+  const startNewGame = (side: Color = playerSide, botId: PersonalityBotId | null = selectedBotId) => {
     engine.current?.stop();
     isEditingRef.current = false;
     isStandardGame.current = true;
@@ -404,13 +446,14 @@ function App() {
     setIsEditingPosition(false);
     playerColor.current = side;
     setPlayerSide(side);
+    setSelectedBotId(botId);
     game.current.reset();
     setIllegalMove(false);
     selectedSquare.current = null;
     refreshBoard();
     persistCurrentGame();
-    if (side === 'black' && (engineState === 'ready' || level === 0)) {
-      requestBotMove(level);
+    if (side === 'black' && (engineState === 'ready' || level === 0 || botId)) {
+      requestBotMove(level, botId);
     }
   };
 
@@ -465,7 +508,8 @@ function App() {
 
   const currentTurn = game.current.turn === 'w' ? 'white' : 'black';
   const botLevel = BOT_LEVELS[level] ?? BOT_LEVELS[10];
-  const botName = level === 0 ? 'Bot aleatório' : `Stockfish · nível ${level}`;
+  const selectedBot = PERSONALITY_BOTS.find((bot) => bot.id === selectedBotId) ?? null;
+  const botName = selectedBot?.name ?? (level === 0 ? 'Bot aleatório' : `Stockfish · nível ${level}`);
   const engineThinking = engineState === 'thinking';
   const moveHistory = game.current.getVerboseHistory();
   const pieceNames: Record<string, string> = {
@@ -539,9 +583,87 @@ function App() {
     }
   };
 
+  const enterAccount = (profile: PlayerProfile) => {
+    setAccount(profile);
+    setGuest(false);
+    setCompletedGames(loadGameHistory());
+    const saved = loadActiveGame();
+    gameEnded.current = false;
+    isStandardGame.current = true;
+    isEditingRef.current = false;
+    setIsEditingPosition(false);
+    setSelectedBotId(profile.preferredBotId);
+    if (saved) {
+      game.current = restoreGame(saved);
+      playerColor.current = saved.playerSide ?? 'white';
+      setPlayerSide(playerColor.current);
+      setLevel(saved.level ?? 10);
+      restoredGamePending.current = true;
+      setShowRestoredNotice(true);
+    } else {
+      game.current = new ChessGame();
+      playerColor.current = 'white';
+      setPlayerSide('white');
+      setShowRestoredNotice(false);
+      restoredGamePending.current = false;
+    }
+    setGameStatus(game.current.status);
+    setMoveCount(game.current.getSanHistory().length);
+    setActivePage('home');
+  };
+
+  const continueAsGuest = () => {
+    setAccount(null);
+    setGuest(true);
+    setCompletedGames([]);
+    setSelectedBotId(null);
+    game.current = new ChessGame();
+    playerColor.current = 'white';
+    setPlayerSide('white');
+    gameEnded.current = false;
+    isStandardGame.current = true;
+    restoredGamePending.current = false;
+    setShowRestoredNotice(false);
+    setGameStatus(game.current.status);
+    setMoveCount(0);
+    setActivePage('home');
+  };
+
+  const signOut = () => {
+    logoutAccount();
+    gameEnded.current = true;
+    engine.current?.stop();
+    setAccount(null);
+    setGuest(false);
+    setCompletedGames([]);
+    setProfileOpen(false);
+    setActivePage('home');
+  };
+
+  const challengeBot = (bot: PersonalityBot) => {
+    setLevel(0);
+    levelRef.current = 0;
+    setSelectedBotId(bot.id);
+    if (account) setAccount(updateBotPreference(account.id, bot.id));
+    setActivePage('play');
+    startNewGame(playerSide, bot.id);
+  };
+
+  const selectStockfish = () => {
+    setSelectedBotId(null);
+    setLevel(10);
+    levelRef.current = 10;
+    if (account) setAccount(updateBotPreference(account.id, null));
+    persistCurrentGame();
+  };
+
+  if (!account && !guest) {
+    return <EntryScreen onEnter={enterAccount} onGuest={continueAsGuest} />;
+  }
+
   return (
     <main className="min-h-screen bg-[#161512] text-[#e8e6e3]">
-      <header className="flex min-h-16 flex-wrap items-center justify-between gap-y-2 border-b border-white/10 px-5 py-2 sm:px-8">
+      <header className="site-header flex min-h-16 flex-wrap items-center justify-between gap-y-2 border-b border-white/10 px-5 py-2 sm:px-8">
         <div className="flex items-center gap-3">
           <div className="flex h-9 w-9 items-center justify-center rounded-lg bg-[#81b64c] text-2xl text-[#161512]">
             ♞
@@ -552,7 +674,7 @@ function App() {
             <p className="text-[11px] text-[#8f8d89]">Fundação de jogo</p>
           </div>
         </div>
-        <nav className="flex items-center gap-1" aria-label="Menu principal">
+        <nav className="main-nav flex items-center gap-1" aria-label="Menu principal">
           <button
             className={`main-nav-button ${activePage === 'home' ? 'active' : ''}`}
             aria-current={activePage === 'home' ? 'page' : undefined}
@@ -566,6 +688,13 @@ function App() {
             onClick={() => setActivePage('play')}
           >
             Jogar
+          </button>
+          <button
+            className={`main-nav-button ${activePage === 'bots' ? 'active' : ''}`}
+            aria-current={activePage === 'bots' ? 'page' : undefined}
+            onClick={() => setActivePage('bots')}
+          >
+            Bots
           </button>
           <button
             className={`main-nav-button ${activePage === 'analysis' ? 'active' : ''}`}
@@ -582,6 +711,17 @@ function App() {
             Revisar Partida
           </button>
         </nav>
+        <div className="account-header">
+          <button className="account-profile-button" onClick={() => setProfileOpen(true)}>
+            <span className="account-avatar">
+              {account?.avatar ? <img src={account.avatar} alt="" /> : account ? '♞' : '♟'}
+            </span>
+            <span>{account?.displayName ?? 'Convidado'}{account && <small>{account.elo} ELO · {eloCategory(account.elo)}</small>}</span>
+          </button>
+          <button className="account-logout-button" onClick={account ? signOut : () => setProfileOpen(true)}>
+            {account ? 'Sair' : 'Perfil'}
+          </button>
+        </div>
       </header>
 
       <section className={`${activePage === 'home' ? '' : 'hidden'} home-page mx-auto max-w-6xl px-4 py-10 sm:px-8`}>
@@ -590,11 +730,21 @@ function App() {
           <div>
             <p className="home-eyebrow">ISAAK CHESS · ESTUDE NO SEU RITMO</p>
             <h2>Jogue. Analise. Evolua.</h2>
-            <p>Escolha uma atividade para começar. Suas partidas contra o bot são salvas neste navegador.</p>
+            <p>
+              {account
+                ? `Olá, ${account.displayName}. Seu progresso fica salvo neste navegador.`
+                : 'Convidado: suas partidas e estatísticas não serão salvas.'}
+            </p>
           </div>
         </div>
 
         <div className="home-options" aria-label="Opções disponíveis">
+          <button className="home-option" onClick={() => setActivePage('bots')}>
+            <span className="home-option-icon" aria-hidden="true">♛</span>
+            <span className="home-option-title">Desafiar um bot</span>
+            <span className="home-option-copy">Escolha entre seis adversários com ratings e estilos próprios.</span>
+            <span className="home-option-action">Ver adversários →</span>
+          </button>
           <button className="home-option" onClick={() => setActivePage('play')}>
             <span className="home-option-icon" aria-hidden="true">♟</span>
             <span className="home-option-title">Jogar contra o bot</span>
@@ -628,10 +778,22 @@ function App() {
         </section>
       </section>
 
+      <div className={activePage === 'bots' ? '' : 'hidden'}>
+        <BotSelectionPage
+          profile={account}
+          guest={guest}
+          selectedBot={selectedBotId}
+          onSelect={(bot) => setSelectedBotId(bot.id)}
+          onChallenge={challengeBot}
+        />
+      </div>
+
       <div className={`${activePage === 'play' ? '' : 'hidden'} mx-auto grid max-w-6xl gap-8 px-4 py-8 md:grid-cols-[minmax(0,660px)_300px] md:items-center md:px-8`}>
         <section className="mx-auto w-full max-w-[660px]">
           <div className="mb-3 flex items-center gap-3 rounded-lg bg-[#262522] px-4 py-3">
-            <div className={`player-icon ${currentTurn === 'black' ? 'piece-black' : ''}`}>♟</div>
+            <div className={`player-icon ${currentTurn === 'black' ? 'piece-black' : ''}`}>
+              {currentTurn !== playerSide && selectedBot ? selectedBot.avatar : '♟'}
+            </div>
             <div className="min-w-0 flex-1">
               <p className="truncate text-sm font-semibold">
                 {currentTurn === playerSide ? 'Você' : botName}
@@ -658,9 +820,25 @@ function App() {
           <div className="mb-5">
             <h2 className="text-base font-bold">Jogar contra o bot</h2>
             <p className="mt-1 text-xs leading-5 text-[#a6a39d]">
-              Nível 0 joga aleatoriamente; nos demais níveis, Stockfish real roda localmente.
+              {selectedBot
+                ? `${selectedBot.name} · ${selectedBot.elo} ELO de referência · estilo ${selectedBot.personality.toLocaleLowerCase('pt-BR')}.`
+                : 'Nível 0 joga aleatoriamente; nos demais níveis, Stockfish real roda localmente.'}
             </p>
           </div>
+
+          {selectedBot && (
+            <div className="selected-bot-panel">
+              <span className={`bot-avatar bot-avatar-${selectedBot.style}`}>{selectedBot.avatar}</span>
+              <div><strong>{selectedBot.name} · {selectedBot.elo} ELO</strong><small>{selectedBot.personality} · {selectedBot.description}</small></div>
+              <button onClick={() => setActivePage('bots')}>Trocar</button>
+              <button
+                disabled={engineThinking}
+                onClick={selectStockfish}
+              >
+                Stockfish
+              </button>
+            </div>
+          )}
 
           {!isEditingPosition ? (
             <button className="edit-position-button mb-5" onClick={beginPositionEditing}>
@@ -785,32 +963,36 @@ function App() {
             <option value="black">Pretas</option>
           </select>
 
-          <div className="mb-2 flex items-center justify-between">
-            <label className="text-xs font-semibold text-[#c5c3bd]" htmlFor="level">
-              Dificuldade
-            </label>
-            <span className="rounded bg-[#34322e] px-2 py-1 text-xs font-bold text-[#a5cf74]">
-              {level} / 20 · {botLevel.elo === 'sem Elo' ? botLevel.elo : `${botLevel.elo} Elo`}
-            </span>
-          </div>
-          <input
-            id="level"
-            className="level-slider mb-1"
-            type="range"
-            min="0"
-            max="20"
-            value={level}
-            onChange={(event) => setLevel(Number(event.target.value))}
-          />
-          <div className="mb-6 flex justify-between text-[10px] text-[#8f8d89]">
-            <span>0 · Aleatório</span>
-            <span>20 · Força total</span>
-          </div>
-          <p className="mb-5 text-xs leading-5 text-[#a6a39d]" aria-live="polite">
-            <strong className="text-[#c5c3bd]">{botLevel.title}:</strong> {botLevel.description}
-            <br />
-            Elo é uma estimativa e pode variar conforme posição e tempo de busca. Nível 0 não tem rating comparável.
-          </p>
+          {!selectedBot && (
+            <>
+              <div className="mb-2 flex items-center justify-between">
+                <label className="text-xs font-semibold text-[#c5c3bd]" htmlFor="level">
+                  Dificuldade
+                </label>
+                <span className="rounded bg-[#34322e] px-2 py-1 text-xs font-bold text-[#a5cf74]">
+                  {level} / 20 · {botLevel.elo === 'sem Elo' ? botLevel.elo : `${botLevel.elo} Elo`}
+                </span>
+              </div>
+              <input
+                id="level"
+                className="level-slider mb-1"
+                type="range"
+                min="0"
+                max="20"
+                value={level}
+                onChange={(event) => setLevel(Number(event.target.value))}
+              />
+              <div className="mb-6 flex justify-between text-[10px] text-[#8f8d89]">
+                <span>0 · Aleatório</span>
+                <span>20 · Força total</span>
+              </div>
+              <p className="mb-5 text-xs leading-5 text-[#a6a39d]" aria-live="polite">
+                <strong className="text-[#c5c3bd]">{botLevel.title}:</strong> {botLevel.description}
+                <br />
+                Elo é uma estimativa e pode variar conforme posição e tempo de busca. Nível 0 não tem rating comparável.
+              </p>
+            </>
+          )}
 
           <button className="primary-button" onClick={() => startNewGame()}>
             Nova partida
@@ -847,7 +1029,9 @@ function App() {
                 ? 'Falha ao carregar o motor'
                 : engineThinking
                   ? `${botName} está pensando…`
-                  : level === 0
+                    : selectedBot
+                      ? `${selectedBot.name} pronto`
+                      : level === 0
                     ? 'Bot aleatório pronto'
                     : 'Stockfish pronto'}
           </div>
@@ -868,6 +1052,13 @@ function App() {
         history={completedGames}
         reviewRequest={reviewRequest}
       />
+      {profileOpen && (
+        <ProfilePanel
+          profile={account}
+          onClose={() => setProfileOpen(false)}
+          onUpdate={setAccount}
+        />
+      )}
       {finalOutcome && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4">
           <section
