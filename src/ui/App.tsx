@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react';
 import { Chessground } from 'chessground';
 import type { Api } from 'chessground/api';
 import type { Color, Key } from 'chessground/types';
@@ -43,6 +43,8 @@ import {
   type PersonalityBot,
   type PersonalityBotId,
 } from '../engine/personalityBots';
+
+const OnlineChessPage = lazy(() => import('../online/OnlineChessPage'));
 
 type GameResult = '1-0' | '0-1' | '1/2-1/2';
 
@@ -92,7 +94,8 @@ function App() {
   const [account, setAccount] = useState<PlayerProfile | null>(() => loadSessionProfile());
   const [guest, setGuest] = useState(false);
   const [profileOpen, setProfileOpen] = useState(false);
-  const [activePage, setActivePage] = useState<'home' | 'play' | 'analysis' | 'review' | 'bots'>('home');
+  const [activePage, setActivePage] = useState<'home' | 'play' | 'analysis' | 'review' | 'bots' | 'online'>('home');
+  const [onlineVisited, setOnlineVisited] = useState(false);
   const [initialGame] = useState(() => {
     const saved = account ? loadActiveGame() : null;
     return { saved, game: restoreGame(saved) };
@@ -708,6 +711,16 @@ function App() {
             Jogar
           </button>
           <button
+            className={`main-nav-button ${activePage === 'online' ? 'active' : ''}`}
+            aria-current={activePage === 'online' ? 'page' : undefined}
+            onClick={() => {
+              setOnlineVisited(true);
+              setActivePage('online');
+            }}
+          >
+            Online
+          </button>
+          <button
             className={`main-nav-button ${activePage === 'bots' ? 'active' : ''}`}
             aria-current={activePage === 'bots' ? 'page' : undefined}
             onClick={() => setActivePage('bots')}
@@ -768,6 +781,18 @@ function App() {
             <span className="home-option-title">Jogar contra o bot</span>
             <span className="home-option-copy">Enfrente Stockfish em 20 níveis ou experimente o nível aleatório.</span>
             <span className="home-option-action">Abrir jogo →</span>
+          </button>
+          <button
+            className="home-option"
+            onClick={() => {
+              setOnlineVisited(true);
+              setActivePage('online');
+            }}
+          >
+            <span className="home-option-icon" aria-hidden="true">♟</span>
+            <span className="home-option-title">Jogar online</span>
+            <span className="home-option-copy">Encontre pessoas, escolha o relógio e desafie-se em variantes.</span>
+            <span className="home-option-action">Procurar partida →</span>
           </button>
           <button className="home-option" onClick={() => setActivePage('analysis')}>
             <span className="home-option-icon" aria-hidden="true">⌕</span>
@@ -1072,6 +1097,13 @@ function App() {
         </aside>
       </div>
       <AnalysisPage active={activePage === 'analysis'} />
+      {onlineVisited && (
+        <div className={activePage === 'online' ? '' : 'hidden'}>
+          <Suspense fallback={<p className="platform-page online-page" role="status">Carregando modo online…</p>}>
+            <OnlineChessPage active={activePage === 'online'} />
+          </Suspense>
+        </div>
+      )}
       <ReviewPage
         active={activePage === 'review'}
         history={completedGames}

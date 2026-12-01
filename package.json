@@ -12,6 +12,7 @@
     "test:analysis": "node --test tests"
   },
   "dependencies": {
+    "@supabase/supabase-js": "^2.120.0",
     "chess.js": "^1.4.0",
     "chessground": "^9.2.1",
     "react": "^19.0.0",
