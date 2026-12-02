@@ -2303,6 +2303,7 @@ body {
 .bot-avatar-strategic { background: linear-gradient(140deg, #62472d, #2b2118); color: #f0d0a6; }
 .bot-avatar-tactical { background: linear-gradient(140deg, #63334d, #291a2b); color: #ffc0dc; }
 .bot-avatar-master { background: linear-gradient(140deg, #6a5a31, #2d271a); color: #fae3a1; }
+.bot-avatar-alien { background: linear-gradient(140deg, #5c36a0, #160f24); color: #d7b6ff; }
 
 .bot-card-title {
   display: flex;
@@ -2393,6 +2394,80 @@ body {
 .guest-rating-note {
   color: #a9a0b1 !important;
 }
+
+.alien-master-panel {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 16px;
+  margin-top: 20px;
+  border: 1px solid #6849a0;
+  border-radius: 12px;
+  background: linear-gradient(145deg, #1d1728, #100e14);
+  padding: 18px;
+  color: #d9c8ed;
+}
+
+.alien-master-panel h3 {
+  margin-top: 4px;
+  color: #f0e8fa;
+  font-size: 19px;
+  font-weight: 850;
+}
+
+.alien-master-panel p:not(.entry-eyebrow) {
+  margin-top: 7px;
+  color: #b5a9c2;
+  font-size: 11px;
+  line-height: 1.55;
+}
+
+.alien-master-panel > label {
+  display: grid;
+  align-content: center;
+  gap: 8px;
+  color: #d6c6e8;
+  font-size: 11px;
+  font-weight: 700;
+}
+
+.alien-master-panel select {
+  width: 100%;
+  border: 1px solid #514364;
+  border-radius: 7px;
+  background: #17131d;
+  padding: 9px;
+  color: #eee5f7;
+  font-size: 11px;
+}
+
+.alien-master-panel input[type="range"] { accent-color: #b68bfa; }
+
+.alien-library-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  grid-column: 1 / -1;
+}
+
+.alien-library-actions span {
+  margin-right: auto;
+  color: #c4b4d7;
+  font-size: 11px;
+}
+
+.alien-library-actions button {
+  border: 1px solid #58476d;
+  border-radius: 6px;
+  background: #261d31;
+  padding: 8px 10px;
+  color: #e2d4f1;
+  font-size: 10px;
+  font-weight: 700;
+}
+
+.alien-library-actions button:hover { border-color: #a781d7; }
+.alien-library-message { grid-column: 1 / -1; }
 
 .account-header {
   display: flex;
@@ -2621,6 +2696,7 @@ body {
   .bot-card-grid { grid-template-columns: minmax(0, 1fr); }
   .bot-card { min-height: 0; }
   .bot-description { min-height: 0; }
+  .alien-master-panel { grid-template-columns: minmax(0, 1fr); }
   .main-nav {
     justify-content: flex-start;
     overflow-x: auto;

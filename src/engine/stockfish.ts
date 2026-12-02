@@ -4,6 +4,10 @@ import {
   type PersonalityBotId,
   type PersonalityCandidate,
 } from './personalityBots.ts';
+import {
+  chooseAlienGambitCandidate,
+  type AlienGambitSettings,
+} from './alienGambitMaster.ts';
 
 export type EngineState = 'loading' | 'ready' | 'thinking' | 'error';
 
@@ -16,6 +20,10 @@ interface SearchRequest {
   bot?: {
     id: PersonalityBotId;
     strength: BotStrengthProfile;
+  };
+  alienMaster?: {
+    settings: AlienGambitSettings;
+    bookMoves: readonly string[];
   };
 }
 
@@ -56,7 +64,7 @@ export class StockfishEngine {
       const optionName = message.slice('option name '.length).split(/\s+/, 1)[0];
       if (optionName) this.uciOptions.add(optionName);
     } else if (message.startsWith('info ')) {
-      if (this.currentSearch?.bot) {
+      if (this.currentSearch?.bot || this.currentSearch?.alienMaster) {
         const candidate = this.parseCandidate(message);
         const previous = candidate ? this.candidates.get(candidate.multipv) : undefined;
         if (candidate && (!previous || candidate.depth >= previous.depth)) {
@@ -90,7 +98,10 @@ export class StockfishEngine {
           const personalityMove = completedSearch?.bot
             ? this.chooseCandidate(completedSearch, move)
             : null;
-          this.onBestMove(personalityMove ?? move);
+          const alienMove = completedSearch?.alienMaster
+            ? this.chooseAlienMove(completedSearch, move)
+            : null;
+          this.onBestMove(personalityMove ?? alienMove ?? move);
         }
         this.candidates.clear();
         this.onState('ready');
@@ -138,6 +149,23 @@ export class StockfishEngine {
     );
   }
 
+  private chooseAlienMove(request: SearchRequest, engineMove: string): string | null {
+    const alien = request.alienMaster;
+    if (!alien) return null;
+    const currentDepth = Math.max(...[...this.candidates.values()].map(({ depth }) => depth));
+    if (!Number.isFinite(currentDepth)) return null;
+    const candidates = [...this.candidates.values()].filter(
+      (candidate) => candidate.depth >= currentDepth - 1,
+    );
+    return chooseAlienGambitCandidate(
+      request.fen,
+      candidates,
+      engineMove,
+      alien.settings,
+      alien.bookMoves,
+    );
+  }
+
   private beginSearch(request: SearchRequest): void {
     const { fen, level } = request;
     if (!this.isReady) return;
@@ -156,13 +184,19 @@ export class StockfishEngine {
     if (useUciElo && request.bot) {
       this.worker.postMessage(`setoption name UCI_Elo value ${request.bot.strength.elo}`);
     }
-    const skillLevel = request.bot
+    const skillLevel = request.alienMaster
+      ? request.alienMaster.settings.mode === 'absolute' ? 20 : 16
+      : request.bot
       ? useUciElo ? 20 : request.bot.strength.fallbackSkillLevel
       : level;
     this.worker.postMessage(`setoption name Skill Level value ${skillLevel}`);
-    this.worker.postMessage(`setoption name MultiPV value ${request.bot ? 3 : 1}`);
+    this.worker.postMessage(`setoption name MultiPV value ${request.bot || request.alienMaster ? 3 : 1}`);
     this.worker.postMessage(`position fen ${fen}`);
-    if (useUciElo && request.bot) {
+    if (request.alienMaster) {
+      this.worker.postMessage(
+        `go movetime ${request.alienMaster.settings.mode === 'absolute' ? 5000 : 1200}`,
+      );
+    } else if (useUciElo && request.bot) {
       this.worker.postMessage(`go movetime ${request.bot.strength.moveTimeMs}`);
     } else if (request.bot) {
       this.worker.postMessage(`go depth ${request.bot.strength.fallbackDepth}`);
@@ -178,8 +212,9 @@ export class StockfishEngine {
     level: number,
     legalMoves: readonly string[] = [],
     bot?: { id: PersonalityBotId; elo: number },
+    alienMaster?: { settings: AlienGambitSettings; bookMoves: readonly string[] },
   ): void {
-    if (level === 0 && !bot) {
+    if (level === 0 && !bot && !alienMaster) {
       this.queuedSearch = null;
       if (this.pendingSearch) {
         this.ignoreCurrentResult = true;
@@ -194,6 +229,7 @@ export class StockfishEngine {
       fen,
       level,
       ...(bot ? { bot: { id: bot.id, strength: botStrengthForElo(bot.elo) } } : {}),
+      ...(alienMaster ? { alienMaster } : {}),
     };
     if (!this.isReady || this.pendingSearch) {
       this.queuedSearch = request;

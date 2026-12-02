@@ -169,3 +169,43 @@ test('low-rated personality bots use the rating-mapped Skill Level fallback', as
     restoreWorker();
   }
 });
+
+test('Alien Gambit Master prefers a sourced book move within tolerance and keeps absolute mode engine-led', async () => {
+  const restoreWorker = installWorker(['e1e2', 'e1e2']);
+  const fen = '4k3/8/8/8/2Q5/8/8/4K3 w - - 0 1';
+  const requests = [
+    {
+      expected: 'c4c6',
+      settings: { mode: 'strategic', toleranceCp: 10 },
+    },
+    {
+      expected: 'e1e2',
+      settings: { mode: 'absolute', toleranceCp: 200 },
+    },
+  ];
+
+  try {
+    for (const request of requests) {
+      const moveReceived = new Promise((resolve) => {
+        const engine = new StockfishEngine(() => {}, (move) => resolve({ engine, move }));
+        engine.search(fen, 0, [], undefined, {
+          settings: request.settings,
+          bookMoves: ['c4c6'],
+        });
+      });
+      const { engine, move } = await moveReceived;
+      try {
+        assert.equal(move, request.expected);
+        const messages = FakeWorker.instances.at(-1).messages;
+        assert.ok(messages.includes('setoption name MultiPV value 3'));
+        assert.ok(messages.includes(
+          `go movetime ${request.settings.mode === 'absolute' ? 5000 : 1200}`,
+        ));
+      } finally {
+        engine.destroy();
+      }
+    }
+  } finally {
+    restoreWorker();
+  }
+});

@@ -41,8 +41,16 @@ import {
 import {
   PERSONALITY_BOTS,
   type PersonalityBot,
-  type PersonalityBotId,
 } from '../engine/personalityBots';
+import {
+  ALIEN_GAMBIT_MASTER,
+  ALIEN_GAMBIT_MASTER_ID,
+  alienGambitBookMoves,
+  loadAlienGambitSettings,
+  saveAlienGambitSettings,
+  type AlienGambitSettings,
+  type SelectableBotId,
+} from '../engine/alienGambitMaster';
 
 const OnlineChessPage = lazy(() => import('../online/OnlineChessPage'));
 
@@ -116,8 +124,11 @@ function App() {
   const [completedGames, setCompletedGames] = useState<SavedGame[]>(() => account ? loadGameHistory() : []);
   const [playerSide, setPlayerSide] = useState<Color>(initialGame.saved?.playerSide ?? 'white');
   const [level, setLevel] = useState(initialGame.saved?.level ?? 10);
-  const [selectedBotId, setSelectedBotId] = useState<PersonalityBotId | null>(
+  const [selectedBotId, setSelectedBotId] = useState<SelectableBotId | null>(
     () => account?.preferredBotId ?? null,
+  );
+  const [alienSettings, setAlienSettings] = useState<AlienGambitSettings>(
+    () => loadAlienGambitSettings(),
   );
   const levelRef = useRef(level);
   levelRef.current = level;
@@ -257,6 +268,14 @@ function App() {
     const legalMoves = game.current.legalMoves.map(
       ({ from, to, promotion }) => `${from}${to}${promotion ?? ''}`,
     );
+    if (botId === ALIEN_GAMBIT_MASTER_ID) {
+      const fen = game.current.fen;
+      engine.current?.search(fen, difficulty, legalMoves, undefined, {
+        settings: loadAlienGambitSettings(),
+        bookMoves: alienGambitBookMoves(fen),
+      });
+      return;
+    }
     const personalityBot = PERSONALITY_BOTS.find((bot) => bot.id === botId);
     if (personalityBot) {
       engine.current?.search(game.current.fen, difficulty, legalMoves, {
@@ -445,7 +464,7 @@ function App() {
     };
   }, [activePage, eraseEditPiece, isEditingPosition, makeMove, playerSide, refreshBoard, selectedEditPiece, showIllegalMove]);
 
-  const startNewGame = (side: Color = playerSide, botId: PersonalityBotId | null = selectedBotId) => {
+  const startNewGame = (side: Color = playerSide, botId: SelectableBotId | null = selectedBotId) => {
     engine.current?.stop();
     isEditingRef.current = false;
     isStandardGame.current = true;
@@ -520,7 +539,8 @@ function App() {
 
   const currentTurn = game.current.turn === 'w' ? 'white' : 'black';
   const botLevel = BOT_LEVELS[level] ?? BOT_LEVELS[10];
-  const selectedBot = PERSONALITY_BOTS.find((bot) => bot.id === selectedBotId) ?? null;
+  const selectedBot = PERSONALITY_BOTS.find((bot) => bot.id === selectedBotId) ??
+    (selectedBotId === ALIEN_GAMBIT_MASTER_ID ? ALIEN_GAMBIT_MASTER : null);
   const botName = selectedBot?.name ?? (level === 0 ? 'Bot aleatório' : `Stockfish · nível ${level}`);
   const engineThinking = engineState === 'thinking';
   const moveHistory = game.current.getVerboseHistory();
@@ -661,7 +681,7 @@ function App() {
     setActivePage('home');
   };
 
-  const challengeBot = (bot: PersonalityBot) => {
+  const challengeBot = (bot: PersonalityBot | typeof ALIEN_GAMBIT_MASTER) => {
     setLevel(0);
     levelRef.current = 0;
     setSelectedBotId(bot.id);
@@ -773,7 +793,7 @@ function App() {
           <button className="home-option" onClick={() => setActivePage('bots')}>
             <span className="home-option-icon" aria-hidden="true">♛</span>
             <span className="home-option-title">Desafiar um bot</span>
-            <span className="home-option-copy">Escolha entre seis adversários com ratings e estilos próprios.</span>
+            <span className="home-option-copy">Escolha entre sete adversários com estilos e configurações próprios.</span>
             <span className="home-option-action">Ver adversários →</span>
           </button>
           <button className="home-option" onClick={() => setActivePage('play')}>
@@ -828,6 +848,8 @@ function App() {
           selectedBot={selectedBotId}
           onSelect={(bot) => setSelectedBotId(bot.id)}
           onChallenge={challengeBot}
+          settings={alienSettings}
+          onSettingsChange={(settings) => setAlienSettings(saveAlienGambitSettings(settings))}
         />
       </div>
 
@@ -864,7 +886,7 @@ function App() {
             <h2 className="text-base font-bold">Jogar contra o bot</h2>
             <p className="mt-1 text-xs leading-5 text-[#a6a39d]">
               {selectedBot
-                ? `${selectedBot.name} · ${selectedBot.elo} ELO de referência · estilo ${selectedBot.personality.toLocaleLowerCase('pt-BR')}.`
+                ? `${selectedBot.name}${selectedBot.elo === null ? '' : ` · ${selectedBot.elo} ELO de referência`} · estilo ${selectedBot.personality.toLocaleLowerCase('pt-BR')}.`
                 : 'Nível 0 joga aleatoriamente; nos demais níveis, Stockfish real roda localmente.'}
             </p>
           </div>
@@ -872,7 +894,7 @@ function App() {
           {selectedBot && (
             <div className="selected-bot-panel">
               <span className={`bot-avatar bot-avatar-${selectedBot.style}`}>{selectedBot.avatar}</span>
-              <div><strong>{selectedBot.name} · {selectedBot.elo} ELO</strong><small>{selectedBot.personality} · {selectedBot.description}</small></div>
+              <div><strong>{selectedBot.name}{selectedBot.elo === null ? '' : ` · ${selectedBot.elo} ELO`}</strong><small>{selectedBot.personality} · {selectedBot.description}</small></div>
               <button onClick={() => setActivePage('bots')}>Trocar</button>
               <button
                 disabled={engineThinking}

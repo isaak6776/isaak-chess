@@ -18,6 +18,7 @@ import {
   updateBotPreference,
   updateProfile,
 } from '../../src/platform/accountStore.ts';
+import { ALIEN_GAMBIT_MASTER_ID } from '../../src/engine/alienGambitMaster.ts';
 import {
   choosePersonalityCandidate,
   choosePersonalityMove,
@@ -119,6 +120,10 @@ test('account creation, remember choice, private profile fields, and Elo records
     assert.equal(updated.displayName, 'Jogadora');
     assert.equal(updated.avatar, 'data:image/png;base64,AA==');
     assert.equal(updateBotPreference(created.id, 'bishopmind').preferredBotId, 'bishopmind');
+    assert.equal(
+      updateBotPreference(created.id, ALIEN_GAMBIT_MASTER_ID).preferredBotId,
+      ALIEN_GAMBIT_MASTER_ID,
+    );
     const afterWin = recordGameResult(created.id, 1, 800);
     assert.equal(afterWin.elo, 816);
     assert.equal(afterWin.bestElo, 816);

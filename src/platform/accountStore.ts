@@ -1,4 +1,4 @@
-import type { PersonalityBotId } from '../engine/personalityBots';
+import type { SelectableBotId } from '../engine/alienGambitMaster';
 
 export interface PlayerProfile {
   id: string;
@@ -16,7 +16,7 @@ export interface PlayerProfile {
   draws: number;
   accuracyTotal: number;
   accuracyGames: number;
-  preferredBotId: PersonalityBotId | null;
+  preferredBotId: SelectableBotId | null;
   keepSignedIn: boolean;
 }
 
@@ -281,7 +281,7 @@ export function recordGameResult(
 
 export function updateBotPreference(
   id: string,
-  botId: PersonalityBotId | null,
+  botId: SelectableBotId | null,
 ): PlayerProfile {
   const accounts = readAccounts();
   let updated: PlayerProfile | undefined;
