@@ -1,9 +1,5 @@
-import { Chess } from 'chess.js';
-import {
-  choosePersonalityCandidate,
-  type PersonalityBotId,
-  type PersonalityCandidate,
-} from './personalityBots.ts';
+import { Chess, type Square } from 'chess.js';
+import type { PersonalityBotId, PersonalityCandidate } from './personalityBots.ts';
 
 export const ALIEN_GAMBIT_MASTER_ID = 'alien-gambit-master' as const;
 export const ALIEN_GAMBIT_MASTER_STORAGE_KEY = 'xadrez-alien-gambit-master-v1';
@@ -24,14 +20,14 @@ export interface AlienGambitCandidate extends PersonalityCandidate {
 
 export const DEFAULT_ALIEN_GAMBIT_SETTINGS: AlienGambitSettings = {
   mode: 'strategic',
-  toleranceCp: 30,
+  toleranceCp: 300,
 };
 
 export interface AlienGambitBookGame {
   id: string;
   title: string;
   importedAt: string;
-  provenance: 'user-imported-unverified';
+  provenance: 'source-provided-legality-checked' | 'user-imported-unverified';
   moves: Array<{ position: string; move: string }>;
 }
 
@@ -51,10 +47,39 @@ export const ALIEN_GAMBIT_MASTER = {
   style: 'alien',
 } as const;
 
-const MAX_TOLERANCE_CP = 200;
+const MAX_TOLERANCE_CP = 300;
 const MAX_BOOK_GAMES = 100;
 const MAX_PGN_LENGTH = 100_000;
 const MAX_BOOK_PLIES = 20;
+const ALIEN_SOURCE_SAN = [
+  'e4', 'c6', 'd4', 'd5', 'Nc3', 'dxe4', 'Nxe4', 'Nf6', 'Ng5', 'h6', 'Nxf7', 'Kxf7',
+] as const;
+
+function createSourceLine(): AlienGambitBookGame {
+  const chess = new Chess();
+  const moves: AlienGambitBookGame['moves'] = [];
+  for (const san of ALIEN_SOURCE_SAN) {
+    const position = positionKey(chess.fen());
+    const move = chess.move(san);
+    moves.push({ position, move: `${move.from}${move.to}${move.promotion ?? ''}` });
+  }
+  return {
+    id: 'source-provided-alien-gambit-line',
+    title: 'Linha fornecida para Alien Gambit',
+    importedAt: 'source-provided',
+    provenance: 'source-provided-legality-checked',
+    moves,
+  };
+}
+
+const SOURCE_LINE = createSourceLine();
+
+export function alienGambitSourceLine(): AlienGambitBookGame {
+  return {
+    ...SOURCE_LINE,
+    moves: SOURCE_LINE.moves.map((move) => ({ ...move })),
+  };
+}
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -175,7 +200,7 @@ export function importAlienGambitPgn(pgn: string, title?: string): AlienGambitBo
 export function alienGambitBookMoves(fen: string): string[] {
   const key = positionKey(fen);
   return [...new Set(
-    loadAlienGambitBook().flatMap((game) =>
+    [SOURCE_LINE, ...loadAlienGambitBook()].flatMap((game) =>
       game.moves.filter((entry) => entry.position === key).map((entry) => entry.move),
     ),
   )];
@@ -189,8 +214,15 @@ export function chooseAlienGambitCandidate(
   bookMoves: readonly string[],
 ): string | null {
   if (settings.mode === 'absolute') return null;
-  const baseline = candidates.find((candidate) => candidate.move === engineMove);
-  const cpCandidates = candidates.filter((candidate) => candidate.scoreType === 'cp');
+  const chess = new Chess(fen);
+  const legalMoves = new Set(
+    chess.moves({ verbose: true }).map(
+      (move) => `${move.from}${move.to}${move.promotion ?? ''}`,
+    ),
+  );
+  const legalCandidates = candidates.filter((candidate) => legalMoves.has(candidate.move));
+  const baseline = legalCandidates.find((candidate) => candidate.move === engineMove);
+  const cpCandidates = legalCandidates.filter((candidate) => candidate.scoreType === 'cp');
   const best = cpCandidates.reduce<AlienGambitCandidate | undefined>(
     (current, candidate) => !current || candidate.score > current.score ? candidate : current,
     undefined,
@@ -206,15 +238,157 @@ export function chooseAlienGambitCandidate(
   const acceptable = cpCandidates.filter(
     (candidate) => best.score - candidate.score <= settings.toleranceCp,
   );
-  const repertoireMove = acceptable.find((candidate) => bookMoves.includes(candidate.move));
-  if (repertoireMove) return repertoireMove.move;
-  return choosePersonalityCandidate(
-    fen,
-    cpCandidates,
-    'king-zero',
-    settings.toleranceCp,
-    engineMove,
+  const repertoireMove = bookMoves.find((move) =>
+    acceptable.some((candidate) => candidate.move === move),
   );
+  if (repertoireMove) return repertoireMove;
+
+  const mover = chess.turn();
+  const enemy = mover === 'w' ? 'b' : 'w';
+  const enemyKing = findKing(chess, enemy);
+  if (
+    mover !== 'w' ||
+    !enemyKing ||
+    !ALIEN_KING_ATTACK_SQUARES.has(enemyKing) ||
+    !hasQueens(chess)
+  ) {
+    return null;
+  }
+
+  const beforePressure = kingPressure(chess, enemyKing, mover);
+  const scored = acceptable
+    .map((candidate) => ({
+      move: candidate.move,
+      score: scoreAlienMove(chess, candidate.move, enemyKing, beforePressure),
+    }))
+    .filter(({ score }) => score > 0)
+    .sort((left, right) => right.score - left.score || left.move.localeCompare(right.move));
+  return scored[0]?.move ?? null;
+}
+
+const ALIEN_KING_ATTACK_SQUARES = new Set(['f7', 'e7', 'f8']);
+
+export function isAlienAttackPosition(fen: string): boolean {
+  const chess = new Chess(fen);
+  const king = findKing(chess, 'b');
+  return chess.turn() === 'w' &&
+    Boolean(king && ALIEN_KING_ATTACK_SQUARES.has(king)) &&
+    hasQueens(chess);
+}
+
+const ALIEN_TARGET_SAN: Readonly<Record<string, number>> = {
+  Bc4: 30,
+  Bd3: 20,
+  Bb5: 15,
+  Nf3: 10,
+  g4: 10,
+  f4: 30,
+  Qf3: 30,
+  Re1: 30,
+  'O-O': 15,
+};
+
+function findKing(chess: Chess, color: 'w' | 'b'): Square | undefined {
+  for (const rank of chess.board()) {
+    for (const piece of rank) {
+      if (piece?.color === color && piece.type === 'k') return piece.square;
+    }
+  }
+  return undefined;
+}
+
+function hasQueens(chess: Chess): boolean {
+  let whiteQueen = false;
+  let blackQueen = false;
+  for (const rank of chess.board()) {
+    for (const piece of rank) {
+      if (piece?.type === 'q') {
+        if (piece.color === 'w') whiteQueen = true;
+        else blackQueen = true;
+      }
+    }
+  }
+  return whiteQueen && blackQueen;
+}
+
+function kingPressure(chess: Chess, king: Square, attacker: 'w' | 'b'): number {
+  let pressure = chess.attackers(king, attacker).length * 3;
+  const file = 'abcdefgh'.indexOf(king[0] ?? '');
+  const rank = Number(king[1]);
+  for (let fileOffset = -1; fileOffset <= 1; fileOffset += 1) {
+    for (let rankOffset = -1; rankOffset <= 1; rankOffset += 1) {
+      if (fileOffset === 0 && rankOffset === 0) continue;
+      const targetFile = 'abcdefgh'[file + fileOffset];
+      const targetRank = rank + rankOffset;
+      if (!targetFile || targetRank < 1 || targetRank > 8) continue;
+      pressure += chess.attackers(`${targetFile}${targetRank}` as Square, attacker).length;
+    }
+  }
+  return pressure;
+}
+
+function scoreAlienMove(
+  before: Chess,
+  uci: string,
+  enemyKing: Square,
+  beforePressure: number,
+): number {
+  const from = uci.slice(0, 2) as Square;
+  const to = uci.slice(2, 4) as Square;
+  const piece = before.get(from);
+  if (!piece || before.turn() !== 'w') return Number.NEGATIVE_INFINITY;
+  const after = new Chess(before.fen());
+  let move;
+  try {
+    move = after.move({
+      from,
+      to,
+      ...(uci[4] ? { promotion: uci[4] as 'q' | 'r' | 'b' | 'n' } : {}),
+    });
+  } catch {
+    return Number.NEGATIVE_INFINITY;
+  }
+
+  const inCheck = after.isCheck();
+  const enemyResponses = after.moves({ verbose: true });
+  const forcesKingMove = inCheck && enemyResponses.length > 0 &&
+    enemyResponses.every((reply) => after.get(reply.from)?.type === 'k');
+  const pressureDelta = kingPressure(after, enemyKing, 'w') - beforePressure;
+  const development = (piece.type === 'n' || piece.type === 'b') &&
+    ['1', '8'].includes(from[1] ?? '') ? 40 : 0;
+  const activity = Math.max(
+    Math.abs('abcdefgh'.indexOf(to[0] ?? '') - 'abcdefgh'.indexOf(enemyKing[0] ?? '')),
+    Math.abs(Number(to[1]) - Number(enemyKing[1])),
+  ) <= 3;
+  const center = ['d4', 'e4', 'd5', 'e5'].includes(to) ? 15 : 0;
+  const targetPreference = ALIEN_TARGET_SAN[move.san.replace(/[+#]$/, '')] ?? 0;
+  const opensLineToKing = (piece.type === 'b' || piece.type === 'r') &&
+    after.attackers(enemyKing, 'w').includes(to) &&
+    !before.attackers(enemyKing, 'w').includes(from);
+  const queenTrade = move.captured === 'q' && piece.type === 'q';
+  const attackingPieceTrade = Boolean(
+    move.captured &&
+    move.captured !== 'p' &&
+    move.captured !== 'k' &&
+    before.attackers(enemyKing, 'w').includes(from),
+  );
+  const passive = !inCheck && !move.captured && pressureDelta <= 0 && !development && !activity;
+
+  let score =
+    (forcesKingMove ? 120 : 0) +
+    (inCheck ? 100 : 0) +
+    (pressureDelta > 0 ? 100 + pressureDelta * 10 : 0) +
+    (pressureDelta > 0 ? 80 : 0) +
+    development +
+    (activity ? 25 : 0) +
+    (opensLineToKing ? 30 : 0) +
+    center +
+    targetPreference;
+  if (queenTrade) score -= 100;
+  if (attackingPieceTrade) score -= 75;
+  if (passive) score -= 50;
+  if (pressureDelta < 0 && !inCheck && !move.captured) score -= 150;
+  return score;
 }
 
 export function exportAlienGambitBackup(): string {

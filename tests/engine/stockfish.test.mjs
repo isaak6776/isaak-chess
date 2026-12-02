@@ -1,9 +1,11 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { Chess } from 'chess.js';
 import { StockfishEngine } from '../../src/engine/stockfish.ts';
 
 class FakeWorker {
   static nextBestMoves = [];
+  static candidateLines = [];
   static instances = [];
 
   messages = [];
@@ -28,9 +30,14 @@ class FakeWorker {
     else if (message === 'isready') this.emit('readyok');
     else if (message === 'stop') this.emit('bestmove e2e4');
     else if (message.startsWith('go ')) {
-      this.emit('info depth 18 multipv 1 score cp 0 pv e1e2');
-      this.emit('info depth 18 multipv 2 score cp -10 pv c4c6');
-      this.emit('info depth 18 multipv 3 score cp -100 pv c4b5');
+      const candidates = FakeWorker.candidateLines.length
+        ? FakeWorker.candidateLines
+        : [
+          'info depth 18 multipv 1 score cp 0 pv e1e2',
+          'info depth 18 multipv 2 score cp -10 pv c4c6',
+          'info depth 18 multipv 3 score cp -100 pv c4b5',
+        ];
+      for (const candidate of candidates) this.emit(candidate);
       const move = FakeWorker.nextBestMoves.shift();
       if (move) this.emit(`bestmove ${move}`);
     }
@@ -45,9 +52,10 @@ class FakeWorker {
   }
 }
 
-function installWorker(nextBestMoves) {
+function installWorker(nextBestMoves, candidateLines = []) {
   const originalWorker = globalThis.Worker;
   FakeWorker.nextBestMoves = [...nextBestMoves];
+  FakeWorker.candidateLines = [...candidateLines];
   FakeWorker.instances = [];
   globalThis.Worker = FakeWorker;
   return () => {
@@ -197,15 +205,72 @@ test('Alien Gambit Master prefers a sourced book move within tolerance and keeps
       try {
         assert.equal(move, request.expected);
         const messages = FakeWorker.instances.at(-1).messages;
-        assert.ok(messages.includes('setoption name MultiPV value 3'));
         assert.ok(messages.includes(
-          `go movetime ${request.settings.mode === 'absolute' ? 5000 : 1200}`,
+          `setoption name MultiPV value ${request.settings.mode === 'strategic' ? 50 : 1}`,
+        ));
+        assert.ok(messages.includes(
+          'go movetime 5000',
         ));
       } finally {
         engine.destroy();
       }
     }
   } finally {
+    restoreWorker();
+  }
+});
+
+test('Alien attack search uses 50 candidates and a move within the configured 300 cp', async () => {
+  const restoreWorker = installWorker(
+    ['a2a3'],
+    [
+      'info depth 18 multipv 1 score cp 0 pv a2a3',
+      'info depth 18 multipv 2 score cp -299 pv f1c4',
+      'info depth 18 multipv 3 score cp -20 pv f1d3',
+    ],
+  );
+  const chess = new Chess();
+  for (const san of ['e4', 'c6', 'd4', 'd5', 'Nc3', 'dxe4', 'Nxe4', 'Nf6', 'Ng5', 'h6', 'Nxf7', 'Kxf7']) {
+    chess.move(san);
+  }
+  const received = new Promise((resolve) => {
+    const engine = new StockfishEngine(() => {}, (move) => resolve({ engine, move }));
+    engine.search(chess.fen(), 0, [], undefined, {
+      settings: { mode: 'strategic', toleranceCp: 300 },
+      bookMoves: [],
+    });
+  });
+  const { engine, move } = await received;
+  try {
+    assert.equal(move, 'f1c4');
+    const messages = FakeWorker.instances[0].messages;
+    assert.ok(messages.includes('setoption name MultiPV value 50'));
+    assert.ok(messages.includes('go movetime 5000'));
+  } finally {
+    engine.destroy();
+    restoreWorker();
+  }
+});
+
+test('Alien strategy falls back to single-PV Stockfish search outside its opening and attack', async () => {
+  const restoreWorker = installWorker(['e2e4']);
+  const fen = 'rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1';
+  const received = new Promise((resolve) => {
+    const engine = new StockfishEngine(() => {}, (move) => resolve({ engine, move }));
+    engine.search(fen, 0, [], undefined, {
+      settings: { mode: 'strategic', toleranceCp: 300 },
+      bookMoves: [],
+    });
+  });
+  const { engine, move } = await received;
+  try {
+    assert.equal(move, 'e2e4');
+    const messages = FakeWorker.instances[0].messages;
+    assert.ok(messages.includes('setoption name MultiPV value 1'));
+    assert.ok(messages.includes('setoption name Skill Level value 20'));
+    assert.ok(messages.includes('go movetime 2500'));
+  } finally {
+    engine.destroy();
     restoreWorker();
   }
 });

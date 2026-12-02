@@ -1,0 +1,4 @@
+# Histórico de atualizações do site
+
+- **01/12/2026 — Alien Gambit Master:** adicionado como adversário independente, com Stockfish local, preferências próprias, repertório de PGNs importáveis e backup JSON; os seis bots anteriores foram preservados.
+- **01/12/2026 — Modo Alien atualizado:** adicionada a linha fornecida `1.e4 c6 2.d4 d5 3.Nc3 dxe4 4.Nxe4 Nf6 5.Ng5 h6 6.Nxf7 Kxf7`, validada quanto à legalidade e identificada como conteúdo fornecido pelo usuário, não teoria externa verificada. O modo estratégico usa tolerância configurável até 300 cp, MultiPV 50 por até 5 segundos quando há repertório/ataque ativo e preferências agressivas condicionais; fora disso e no modo absoluto, usa Stockfish sem bônus Alien. O site informa que profundidade 18+, análise externa e expansão/aprendizado automático da árvore não são garantidos nem implementados.

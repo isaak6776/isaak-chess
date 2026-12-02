@@ -105,8 +105,9 @@ export default function BotSelectionPage({
           <p className="entry-eyebrow">BOT INDEPENDENTE · REPERTÓRIO LOCAL</p>
           <h3 id="alien-master-title">Alien Gambit Master</h3>
           <p>
-            Usa Stockfish local. O repertório começa vazio: importe partidas PGN para criar referências;
-            lances importados são dados do usuário, não teoria verificada.
+            Usa Stockfish local. A linha de entrada fornecida (1.e4 c6 2.d4 d5 3.Nc3 dxe4
+            4.Nxe4 Nf6 5.Ng5 h6 6.Nxf7 Kxf7) foi validada quanto à legalidade, não quanto à força
+            teórica. PGNs importados são referências do usuário, não teoria verificada.
           </p>
         </div>
         <label>
@@ -123,12 +124,12 @@ export default function BotSelectionPage({
           </select>
         </label>
         <label>
-          Tolerância de estratégia: {settings.toleranceCp} centipawns
+          Tolerância de estratégia: {settings.toleranceCp} centipawns (máx. 300)
           <input
             type="range"
             min="0"
-            max="200"
-            step="5"
+            max="300"
+            step="10"
             value={settings.toleranceCp}
             disabled={settings.mode === 'absolute'}
             onChange={(event) => onSettingsChange({
@@ -138,7 +139,7 @@ export default function BotSelectionPage({
           />
         </label>
         <div className="alien-library-actions">
-          <span>{bookCount} {bookCount === 1 ? 'partida' : 'partidas'} no repertório</span>
+          <span>1 linha fornecida + {bookCount} {bookCount === 1 ? 'PGN importado' : 'PGNs importados'}</span>
           <button type="button" onClick={() => pgnInput.current?.click()}>Importar PGN</button>
           <button type="button" onClick={downloadBackup}>Exportar backup</button>
           <button type="button" onClick={() => backupInput.current?.click()}>Restaurar backup</button>
@@ -157,6 +158,14 @@ export default function BotSelectionPage({
             onChange={(event) => void importBackup(event.target.files?.[0])}
           />
         </div>
+        <p className="alien-library-message">
+          Busca estratégica: MultiPV 50 por até 5 s; a profundidade real varia e não é garantida.
+          Sem lance de repertório e fora do ataque Alien ativo, o bot retorna à busca Stockfish normal.
+          Alvos condicionais
+          (Bc4+, Bd3, Bb5, Nf3, g4; depois de Bc4+: Nf3, f4, Qf3, Re1 ou roque) não são sequências
+          forçadas: respostas pretas são geradas legalmente pelo motor. A árvore não se treina nem
+          expande sozinha; ela usa a linha fornecida e os PGNs importados.
+        </p>
         {libraryMessage && <p className="alien-library-message" role="status">{libraryMessage}</p>}
       </section>
       {selected && (

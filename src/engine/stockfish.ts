@@ -6,6 +6,7 @@ import {
 } from './personalityBots.ts';
 import {
   chooseAlienGambitCandidate,
+  isAlienAttackPosition,
   type AlienGambitSettings,
 } from './alienGambitMaster.ts';
 
@@ -24,6 +25,7 @@ interface SearchRequest {
   alienMaster?: {
     settings: AlienGambitSettings;
     bookMoves: readonly string[];
+    strategyActive: boolean;
   };
 }
 
@@ -185,16 +187,23 @@ export class StockfishEngine {
       this.worker.postMessage(`setoption name UCI_Elo value ${request.bot.strength.elo}`);
     }
     const skillLevel = request.alienMaster
-      ? request.alienMaster.settings.mode === 'absolute' ? 20 : 16
+      ? 20
       : request.bot
       ? useUciElo ? 20 : request.bot.strength.fallbackSkillLevel
       : level;
     this.worker.postMessage(`setoption name Skill Level value ${skillLevel}`);
-    this.worker.postMessage(`setoption name MultiPV value ${request.bot || request.alienMaster ? 3 : 1}`);
+    const alienStrategyActive = Boolean(
+      request.alienMaster &&
+      request.alienMaster.settings.mode === 'strategic' &&
+      request.alienMaster.strategyActive,
+    );
+    this.worker.postMessage(
+      `setoption name MultiPV value ${request.bot ? 3 : alienStrategyActive ? 50 : 1}`,
+    );
     this.worker.postMessage(`position fen ${fen}`);
     if (request.alienMaster) {
       this.worker.postMessage(
-        `go movetime ${request.alienMaster.settings.mode === 'absolute' ? 5000 : 1200}`,
+        `go movetime ${alienStrategyActive || request.alienMaster.settings.mode === 'absolute' ? 5000 : 2500}`,
       );
     } else if (useUciElo && request.bot) {
       this.worker.postMessage(`go movetime ${request.bot.strength.moveTimeMs}`);
@@ -229,7 +238,12 @@ export class StockfishEngine {
       fen,
       level,
       ...(bot ? { bot: { id: bot.id, strength: botStrengthForElo(bot.elo) } } : {}),
-      ...(alienMaster ? { alienMaster } : {}),
+      ...(alienMaster ? {
+        alienMaster: {
+          ...alienMaster,
+          strategyActive: alienMaster.bookMoves.length > 0 || isAlienAttackPosition(fen),
+        },
+      } : {}),
     };
     if (!this.isReady || this.pendingSearch) {
       this.queuedSearch = request;
