@@ -115,10 +115,17 @@ function downloadText(contents: string, fileName: string, type: string): void {
   URL.revokeObjectURL(url);
 }
 
-export default function AnalysisPage({ active }: { active: boolean }) {
+export default function AnalysisPage({
+  active,
+  initialPgn,
+}: {
+  active: boolean;
+  initialPgn?: { id: number; pgn: string } | null;
+}) {
   const boardElement = useRef<HTMLDivElement>(null);
   const board = useRef<Api | null>(null);
   const engine = useRef<StockfishAnalysisEngine | null>(null);
+  const importedRequest = useRef<number | null>(null);
   const currentGame = useRef(new Chess());
   const isEditingRef = useRef(false);
   const pointerOrigin = useRef<Key | null>(null);
@@ -328,6 +335,12 @@ export default function AnalysisPage({ active }: { active: boolean }) {
       setError(reason instanceof Error ? reason.message : 'Não foi possível importar o PGN.');
     }
   };
+
+  useEffect(() => {
+    if (!active || !initialPgn || importedRequest.current === initialPgn.id) return;
+    importedRequest.current = initialPgn.id;
+    importPgn(initialPgn.pgn);
+  }, [active, initialPgn?.id, initialPgn?.pgn]);
 
   const importFen = (text: string) => {
     try {
