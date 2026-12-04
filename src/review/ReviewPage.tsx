@@ -3,14 +3,18 @@ import { Chess } from 'chess.js';
 import {
   accuracyQuality,
   accuracyScore,
+  boundReviewPly,
   classifyReviewedMoves,
   countGrades,
   gradeColor,
   gradeIcon,
   gradeLabel,
   importReviewPgn,
+  reviewEmptyState,
   reviewPositions as createReviewPositions,
   scoreForWhite,
+  verifySavedGameReplay,
+  type GameEndReason,
   type MoveGrade,
   type PositionReview,
   type ReviewedMove,
@@ -58,6 +62,19 @@ function resultFromPgn(pgn: string): string {
   return header?.[1] ?? movetext?.[1] ?? '*';
 }
 
+function terminationLabel(termination: GameEndReason | undefined): string | undefined {
+  if (!termination) return undefined;
+  const labels: Record<GameEndReason, string> = {
+    checkmate: 'xeque-mate',
+    stalemate: 'afogamento',
+    draw: 'empate pelas regras',
+    resignation: 'desistência',
+    agreement: 'acordo',
+    timeout: 'tempo esgotado',
+  };
+  return labels[termination];
+}
+
 export default function ReviewPage({
   active,
   history,
@@ -65,7 +82,7 @@ export default function ReviewPage({
 }: {
   active: boolean;
   history: SavedGame[];
-  reviewRequest: { id: number; pgn: string } | null;
+  reviewRequest: { id: number; pgn: string; gameId?: string } | null;
 }) {
   const engine = useRef<StockfishReviewEngine | null>(null);
   const pendingReview = useRef<{
@@ -88,20 +105,17 @@ export default function ReviewPage({
   const [engineStats, setEngineStats] = useState<ReviewSearchStats | null>(null);
   const [engineInfo, setEngineInfo] = useState('');
   const [error, setError] = useState('');
+  const [selectedSavedGame, setSelectedSavedGame] = useState<SavedGame | null>(null);
 
   const selectedMove = reviewMoves.find((review) => review.ply === selectedPly);
   const selectedPosition = positions[selectedPly];
+  const analysisPosition = selectedMove?.before ?? selectedPosition;
   const whiteAccuracy = accuracyScore(reviewMoves, 'w');
   const blackAccuracy = accuracyScore(reviewMoves, 'b');
   const gradeCounts = countGrades(reviewMoves);
-  const topLines = selectedPosition?.lines ?? [];
+  const topLines = analysisPosition?.lines ?? [];
 
   useEffect(() => {
-    if (!active) {
-      engine.current?.stop();
-      return;
-    }
-
     const reviewEngine = new StockfishReviewEngine(
       (state, detail) => {
         setEngineState(state);
@@ -133,7 +147,12 @@ export default function ReviewPage({
       reviewEngine.destroy();
       if (engine.current === reviewEngine) engine.current = null;
     };
-  }, [active]);
+  }, []);
+
+  useEffect(() => {
+    if (!active) engine.current?.pause();
+    else if (engineState === 'paused') engine.current?.resume();
+  }, [active, engineState]);
 
   useEffect(() => {
     if (typeof window === 'undefined' || !('speechSynthesis' in window)) return;
@@ -141,28 +160,26 @@ export default function ReviewPage({
   }, []);
 
   useEffect(() => {
-    if (
-      progress.total > 0 &&
-      progress.completed >= progress.total &&
-      positions.length === progress.total
-    ) {
-      const classified = classifyReviewedMoves(
-        positions[0]?.fen ?? new Chess().fen(),
-        positions.slice(1).map((position) => position.move).filter(
-          (move): move is AnalysisMove => Boolean(move),
-        ),
-        positions,
-      );
-      setReviewMoves(classified);
+    if (positions.length < 2) {
+      setReviewMoves([]);
+      return;
     }
-  }, [positions, progress]);
+    const classified = classifyReviewedMoves(
+      positions[0]?.fen ?? new Chess().fen(),
+      positions.slice(1).map((position) => position.move).filter(
+        (move): move is AnalysisMove => Boolean(move),
+      ),
+      positions,
+    );
+    setReviewMoves(classified);
+  }, [positions]);
 
-  const startReview = (pgn: string) => {
+  const startReview = (pgn: string, savedGame: SavedGame | null = null) => {
     try {
-      const imported = importReviewPgn(pgn);
-      if (imported.moves.length === 0) {
-        throw new Error('A partida precisa conter ao menos um lance para revisão.');
+      if (savedGame && !verifySavedGameReplay(savedGame)) {
+        throw new Error('A partida salva não corresponde aos lances e posições registrados.');
       }
+      const imported = importReviewPgn(pgn);
       const nextPositions: PositionReview[] = createReviewPositions(
         imported.baseFen,
         imported.moves,
@@ -174,10 +191,17 @@ export default function ReviewPage({
       }));
       setImportedPgn(pgn);
       setPgnText(pgn);
+      setSelectedSavedGame(savedGame);
       setPositions(nextPositions);
       setReviewMoves([]);
-      setSelectedPly(imported.moves.length);
-      setProgress({ completed: 0, total: nextPositions.length });
+      setSelectedPly(0);
+      setProgress({ completed: 0, total: imported.moves.length ? nextPositions.length : 0 });
+      if (imported.moves.length === 0) {
+        setEngineState('complete');
+        setEngineStats(null);
+        setError('');
+        return;
+      }
       setEngineState('analyzing');
       setError('');
       setEngineStats(null);
@@ -187,13 +211,21 @@ export default function ReviewPage({
         pendingReview.current = { positions: nextPositions, depth, multipv };
       }
     } catch (reason) {
+      engine.current?.stop();
+      pendingReview.current = null;
+      setPositions([]);
+      setReviewMoves([]);
+      setSelectedSavedGame(null);
+      setProgress({ completed: 0, total: 0 });
+      setEngineState('error');
       setError(reason instanceof Error ? reason.message : 'Não foi possível iniciar a revisão.');
     }
   };
 
-  const loadSavedGame = (saved: SavedGame) => startReview(saved.pgn);
+  const loadSavedGame = (saved: SavedGame) => startReview(saved.pgn, saved);
 
   const loadCurrentPgn = () => startReview(pgnText);
+  const selectPly = (ply: number) => setSelectedPly(boundReviewPly(ply, positions.length));
 
   const chooseAnalysisMode = (mode: 'quick' | 'deep') => {
     const nextDepth = mode === 'quick' ? 18 : 40;
@@ -236,9 +268,26 @@ export default function ReviewPage({
     setVoiceState('idle');
   };
 
+  const handledReviewRequest = useRef<number | null>(null);
   useEffect(() => {
-    if (active && reviewRequest) startReview(reviewRequest.pgn);
-  }, [active, reviewRequest]);
+    if (!active) {
+      return;
+    }
+    if (!reviewRequest || handledReviewRequest.current === reviewRequest.id) return;
+    handledReviewRequest.current = reviewRequest.id;
+    const savedGame = reviewRequest.gameId
+      ? history.find((game) => game.id === reviewRequest.gameId) ?? null
+      : null;
+    if (reviewRequest.gameId && !savedGame) {
+      setPositions([]);
+      setReviewMoves([]);
+      setSelectedSavedGame(null);
+      setEngineState('error');
+      setError('Partida não encontrada no histórico local deste navegador.');
+      return;
+    }
+    startReview(reviewRequest.pgn, savedGame);
+  }, [active, history, reviewRequest]);
 
   const onPgnFile = async (event: ChangeEvent<HTMLInputElement>) => {
     const file = event.target.files?.[0];
@@ -272,16 +321,22 @@ export default function ReviewPage({
 
   const opportunityCount = reviewMoves.filter((review) => review.missedOpportunity).length;
   const decisiveMoves = reviewMoves.filter((review) => review.decisive);
+  const keyMoments = [...reviewMoves]
+    .filter((review) => review.centipawnLoss > 0)
+    .sort((left, right) => right.centipawnLoss - left.centipawnLoss)
+    .slice(0, 3);
   const tacticalCount = reviewMoves.filter((review) => review.tactical).length;
   const strategicCount = reviewMoves.filter((review) => review.strategic).length;
-  const bestLine = topLines.find((line) => line.multipv === 1) ?? selectedPosition?.evaluation;
-  const bestVariation = selectedPosition && bestLine
-    ? uciMovesToSan(selectedPosition.fen, bestLine.pv)
+  const bestLine = topLines.find((line) => line.multipv === 1) ?? analysisPosition?.evaluation;
+  const bestVariation = analysisPosition && bestLine
+    ? uciMovesToSan(analysisPosition.fen, bestLine.pv)
     : [];
   const result = resultFromPgn(importedPgn);
   const whiteWins = result === '1-0';
   const blackWins = result === '0-1';
-  const completedSummary = reviewMoves.length > 0 && engineState === 'complete';
+  const completedSummary = reviewMoves.length > 0 &&
+    engineState === 'complete' &&
+    reviewMoves.length === positions.length - 1;
   const formattedNps = engineStats?.nps
     ? `${new Intl.NumberFormat('pt-BR').format(engineStats.nps)} nós/s`
     : '— nós/s';
@@ -391,7 +446,7 @@ export default function ReviewPage({
             <h2 className="review-label">Última partida e histórico</h2>
             {history.length === 0 ? (
               <p className="review-empty-history">
-                Partidas jogadas contra o Stockfish neste navegador aparecerão aqui.
+                As partidas concluídas neste navegador aparecerão aqui.
               </p>
             ) : (
               <div className="review-history-list">
@@ -407,6 +462,7 @@ export default function ReviewPage({
                         ? 'Partida em andamento'
                         : index === 0 ? 'Última partida' : `Partida ${index + 1}`}
                     </span>
+                    <span>{saved.opponent ?? 'Adversário não registrado'}</span>
                     <span>
                       {saved.status === 'in-progress'
                         ? 'Em andamento'
@@ -414,6 +470,8 @@ export default function ReviewPage({
                           ? 'Vitória por desistência'
                           : saved.termination === 'agreement'
                             ? 'Empate por acordo'
+                            : saved.termination === 'timeout'
+                              ? 'Vitória pelo tempo'
                             : saved.result}
                     </span>
                     <small>{new Date(saved.date).toLocaleString()}</small>
@@ -426,8 +484,24 @@ export default function ReviewPage({
         {error && <p className="mt-3 text-sm text-[#ef9a8d]" role="alert">{error}</p>}
       </div>
 
+      {positions.length === 0 && (
+        <div className="review-empty-state" role={error ? 'alert' : 'status'}>
+          <strong>{reviewEmptyState(history.length, error).title}</strong>
+          <p>{reviewEmptyState(history.length, error).description}</p>
+        </div>
+      )}
+
       {positions.length > 0 && (
         <>
+          {selectedSavedGame && (
+            <p className="review-source-banner" role="status">
+              Partida salva · {selectedSavedGame.opponent ?? 'Adversário não registrado'} ·
+              {' '}{selectedSavedGame.result} · {new Date(selectedSavedGame.date).toLocaleString()}
+              {selectedSavedGame.termination
+                ? ` · Encerramento: ${terminationLabel(selectedSavedGame.termination)}`
+                : ''}
+            </p>
+          )}
           {completedSummary && (
             <section className="review-summary" aria-label="Resumo da partida">
               <div className="review-summary-score">
@@ -444,18 +518,25 @@ export default function ReviewPage({
                 <Count grade="brilliant" count={gradeCounts.brilliant} />
                 <Count grade="excellent" count={gradeCounts.excellent} />
                 <Count grade="good" count={gradeCounts.good} />
-                <Count grade="great" count={gradeCounts.great} />
+                <Count grade="great" count={gradeCounts.great + gradeCounts['missed-chance']} />
                 <Count grade="error" count={gradeCounts.error} />
-                <Count grade="missed-chance" count={gradeCounts['missed-chance']} />
                 <Count grade="capivarada" count={gradeCounts.capivarada} />
               </div>
             </section>
           )}
+          {!completedSummary && (
+            <p className="review-method-note" role="status">
+              {engineState === 'complete'
+                ? 'A análise terminou com posições sem avaliação suficiente; nenhum resultado foi estimado para lances sem dados.'
+                : 'Análise parcial: avaliações e gráfico atualizam conforme Stockfish conclui cada posição. Precisão e categorias finais só aparecem após todas as avaliações válidas.'}
+            </p>
+          )}
           {completedSummary && (
             <p className="review-method-note">
-              Estimativa baseada na perda média de avaliação por lance. Stockfish analisou cada posição
-              localmente com limite solicitado d{depth}; não é uma medida de certeza e pode variar com
-              a posição, o dispositivo e a versão do motor.
+              Estimativa calculada com as avaliações de Stockfish para cada lance, sempre na perspectiva
+              do jogador. Limites: melhor lance ≤10 cp; excelente ≤30; bom ≤80; imprecisão ≤150;
+              erro ≤300; erro grave &gt;300. Profundidade solicitada d{depth}; resultados variam por
+              posição, dispositivo e versão do motor.
             </p>
           )}
 
@@ -463,7 +544,9 @@ export default function ReviewPage({
             <section className="review-main-column">
               <div className="review-board-card">
                 <div className="review-board-heading">
-                  <span>{whiteWins ? 'Brancas venceram' : blackWins ? 'Pretas venceram' : result === '1/2-1/2' ? 'Empate' : 'Revisão da partida'}</span>
+                  <span>{selectedSavedGame?.opponent
+                    ? `Contra ${selectedSavedGame.opponent}`
+                    : whiteWins ? 'Brancas venceram' : blackWins ? 'Pretas venceram' : result === '1/2-1/2' ? 'Empate' : 'Revisão da partida'}</span>
                   <span>{positions.length - 1} lances</span>
                 </div>
                 <div className="review-board-grid">
@@ -476,15 +559,15 @@ export default function ReviewPage({
                     points={graphPoints.plotted}
                     selectedPly={selectedPly}
                     moves={reviewMoves}
-                    onSelect={setSelectedPly}
+                    onSelect={selectPly}
                   />
                 </div>
                 <div className="review-nav">
-                  <button onClick={() => setSelectedPly(0)} disabled={selectedPly === 0}>|◀</button>
-                  <button onClick={() => setSelectedPly((ply) => Math.max(0, ply - 1))} disabled={selectedPly === 0}>◀ Lance anterior</button>
+                  <button onClick={() => selectPly(0)} disabled={selectedPly === 0}>|◀</button>
+                  <button onClick={() => selectPly(selectedPly - 1)} disabled={selectedPly === 0}>◀ Lance anterior</button>
                   <span>{selectedPly === 0 ? 'Posição inicial' : `Após lance ${Math.ceil(selectedPly / 2)}${selectedPly % 2 ? '…' : '.'}`}</span>
-                  <button onClick={() => setSelectedPly((ply) => Math.min(positions.length - 1, ply + 1))} disabled={selectedPly >= positions.length - 1}>Próximo lance ▶</button>
-                  <button onClick={() => setSelectedPly(positions.length - 1)} disabled={selectedPly >= positions.length - 1}>▶|</button>
+                  <button onClick={() => selectPly(selectedPly + 1)} disabled={selectedPly >= positions.length - 1}>Próximo lance ▶</button>
+                  <button onClick={() => selectPly(positions.length - 1)} disabled={selectedPly >= positions.length - 1}>▶|</button>
                 </div>
               </div>
 
@@ -495,7 +578,7 @@ export default function ReviewPage({
                     <button
                       className={`review-move-cell ${selectedPly === review.ply ? 'active' : ''}`}
                       key={review.ply}
-                      onClick={() => setSelectedPly(review.ply)}
+                      onClick={() => selectPly(review.ply)}
                       title={review.explanation}
                     >
                       <span className="review-move-turn">
@@ -592,19 +675,44 @@ export default function ReviewPage({
                     <strong>Top 3 lances</strong>
                     <ol className="mt-2 grid gap-1">
                       {topLines.slice(0, 3).map((line) => {
-                        const variation = selectedPosition
-                          ? uciMovesToSan(selectedPosition.fen, line.pv)
+                        const variation = analysisPosition
+                          ? uciMovesToSan(analysisPosition.fen, line.pv)
                           : [];
+                        const whiteScore = scoreForWhite(line, analysisPosition?.turn ?? 'w') ?? line.score;
                         return (
                           <li key={line.multipv}>
                             {line.multipv}. {variation[0]?.san ?? '—'} · {line.scoreType === 'mate'
-                              ? `mate em ${line.score}`
-                              : `${(line.score / 100).toFixed(2)} peões`}
+                              ? `mate ${whiteScore > 0 ? '+' : ''}${whiteScore} (perspectiva branca)`
+                              : `${whiteScore > 0 ? '+' : ''}${(whiteScore / 100).toFixed(2)} peões (perspectiva branca)`}
                           </li>
                         );
                       })}
                     </ol>
                   </div>
+                </section>
+              )}
+              {selectedPosition && !selectedMove && (
+                <section className="review-card" aria-live="polite">
+                  <h2 className="review-card-title">
+                    {positions.length === 1
+                      ? 'Partida sem lances'
+                      : selectedPosition.evaluation
+                      ? 'Avaliação desta posição'
+                      : 'Aguardando avaliação desta posição'}
+                  </h2>
+                  <p className="review-progress-copy">
+                    {positions.length === 1
+                      ? `Nenhuma posição após um lance para analisar. Resultado registrado: ${result}.`
+                      : selectedPosition.lines.length > 0
+                      ? `Melhor lance: ${uciMovesToSan(selectedPosition.fen, selectedPosition.lines[0]?.pv ?? [])[0]?.san ?? '—'}`
+                      : 'O motor ainda não concluiu essa busca; nenhuma avaliação é presumida.'}
+                  </p>
+                  {positions.length > 1 && (
+                    <p>
+                      Stockfish: <strong>{scoreLabel(selectedPosition)}</strong>
+                      {selectedPosition.evaluation ? ` · profundidade ${selectedPosition.evaluation.depth}` : ''}
+                    </p>
+                  )}
                 </section>
               )}
 
@@ -639,11 +747,12 @@ export default function ReviewPage({
                     <p><span>Oportunidades perdidas</span><strong>{opportunityCount}</strong></p>
                     <p><span>Momentos decisivos</span><strong>{decisiveMoves.length}</strong></p>
                   </div>
-                  {decisiveMoves.length > 0 && (
+                  {keyMoments.length > 0 && (
                     <div className="mt-3 grid gap-2">
-                      {decisiveMoves.map((review) => (
-                        <button className="review-decisive-link" key={review.ply} onClick={() => setSelectedPly(review.ply)}>
-                          Lance {Math.ceil(review.ply / 2)} · {review.move.san} · mudou a avaliação
+                      {keyMoments.map((review) => (
+                        <button className="review-decisive-link" key={review.ply} onClick={() => selectPly(review.ply)}>
+                          Lance {Math.ceil(review.ply / 2)}{review.move.color === 'w' ? '.' : '…'} {review.move.san}
+                          {' '}· perda {(review.centipawnLoss / 100).toFixed(2)} pontos
                         </button>
                       ))}
                     </div>
@@ -657,7 +766,9 @@ export default function ReviewPage({
                   {engineState === 'error'
                     ? 'Não foi possível analisar a partida com Stockfish.'
                     : engineState === 'complete'
-                      ? `Análise concluída · profundidade solicitada d${depth}`
+                      ? positions.length === 1
+                        ? 'Partida sem lances para analisar.'
+                        : `Análise concluída · profundidade solicitada d${depth}`
                       : engineState === 'analyzing'
                         ? `Stockfish analisando posição ${progress.completed + 1} de ${progress.total} · profundidade solicitada d${depth}`
                         : engineState === 'paused'

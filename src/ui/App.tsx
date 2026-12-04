@@ -5,7 +5,6 @@ import type { Color, Key } from 'chessground/types';
 import 'chessground/assets/chessground.base.css';
 import 'chessground/assets/chessground.brown.css';
 import 'chessground/assets/chessground.cburnett.css';
-import { DEFAULT_POSITION } from 'chess.js';
 import { ChessGame, type GameStatus } from '../game/chessGame';
 import { StockfishEngine, type EngineState } from '../engine/stockfish';
 import { BOT_LEVELS } from '../engine/botLevels';
@@ -43,6 +42,13 @@ import {
   type PersonalityBot,
 } from '../engine/personalityBots';
 import {
+  capturedMaterial,
+  formatClock,
+  identifyOpening,
+  LOCAL_TIME_CONTROLS,
+  type LocalTimeControl,
+} from '../game/gameTools';
+import {
   ALIEN_GAMBIT_MASTER,
   ALIEN_GAMBIT_MASTER_ID,
   alienGambitBookMoves,
@@ -51,8 +57,57 @@ import {
   type AlienGambitSettings,
   type SelectableBotId,
 } from '../engine/alienGambitMaster';
+import TrainingPage from '../platform/TrainingPage';
 
 const OnlineChessPage = lazy(() => import('../online/OnlineChessPage'));
+const GAME_TIME_CONTROL_KEY = 'xadrez-base-time-control-v1';
+const GAME_BOARD_THEME_KEY = 'xadrez-base-board-theme-v1';
+const GAME_PIECE_THEME_KEY = 'xadrez-base-piece-theme-v1';
+const GAME_SOUND_KEY = 'xadrez-base-game-sounds-v1';
+type BoardTheme = 'classic' | 'ocean' | 'high-contrast';
+type PieceTheme = 'classic' | 'high-contrast';
+const PROMOTION_SYMBOLS = {
+  white: { q: '♕', r: '♖', b: '♗', n: '♘' },
+  black: { q: '♛', r: '♜', b: '♝', n: '♞' },
+} as const;
+
+function storedTimeControl(): LocalTimeControl {
+  const saved = window.localStorage.getItem(GAME_TIME_CONTROL_KEY);
+  return LOCAL_TIME_CONTROLS.find((control) => control.id === saved) ?? LOCAL_TIME_CONTROLS[0]!;
+}
+
+function storedBoardTheme(): BoardTheme {
+  const saved = window.localStorage.getItem(GAME_BOARD_THEME_KEY);
+  return saved === 'ocean' || saved === 'high-contrast' ? saved : 'classic';
+}
+
+function storedPieceTheme(): PieceTheme {
+  return window.localStorage.getItem(GAME_PIECE_THEME_KEY) === 'high-contrast'
+    ? 'high-contrast'
+    : 'classic';
+}
+
+function playMoveSound(kind: 'move' | 'capture' | 'check' | 'end'): void {
+  try {
+    const AudioContextConstructor = window.AudioContext;
+    if (!AudioContextConstructor) return;
+    const context = new AudioContextConstructor();
+    const oscillator = context.createOscillator();
+    const gain = context.createGain();
+    const frequencies = { move: 480, capture: 300, check: 720, end: 220 };
+    oscillator.frequency.value = frequencies[kind];
+    oscillator.type = 'sine';
+    gain.gain.setValueAtTime(0.055, context.currentTime);
+    gain.gain.exponentialRampToValueAtTime(0.001, context.currentTime + 0.09);
+    oscillator.connect(gain);
+    gain.connect(context.destination);
+    oscillator.start();
+    oscillator.stop(context.currentTime + 0.09);
+    window.setTimeout(() => void context.close(), 150);
+  } catch {
+    // Audio is an optional browser capability; a blocked sound must not interrupt a legal move.
+  }
+}
 
 type GameResult = '1-0' | '0-1' | '1/2-1/2';
 
@@ -65,6 +120,7 @@ interface FinalOutcome {
 }
 
 function pgnWithResult(pgn: string, result: GameResult): string {
+  if (!pgn.trim()) return `[Result "${result}"]\n\n${result}`;
   return pgn
     .replace(/\[Result "(?:1-0|0-1|1\/2-1\/2|\*)"\]/, `[Result "${result}"]`)
     .replace(/(?:1-0|0-1|1\/2-1\/2|\*)\s*$/, result);
@@ -82,11 +138,11 @@ function positionRepetitions(
 }
 
 function restoreGame(saved: SavedGame | null): ChessGame {
-  const restored = new ChessGame();
-  if (!saved?.pgn) return restored;
+  if (!saved?.pgn) return new ChessGame();
 
   try {
     const parsed = parseReviewPgn(saved.pgn);
+    const restored = new ChessGame(parsed.baseFen);
     for (const move of parsed.moves) {
       const result = restored.play(move.from, move.to, move.promotion);
       if (!result.ok) throw new Error('A partida salva contém um lance inválido.');
@@ -102,7 +158,7 @@ function App() {
   const [account, setAccount] = useState<PlayerProfile | null>(() => loadSessionProfile());
   const [guest, setGuest] = useState(false);
   const [profileOpen, setProfileOpen] = useState(false);
-  const [activePage, setActivePage] = useState<'home' | 'play' | 'analysis' | 'review' | 'bots' | 'online'>('home');
+  const [activePage, setActivePage] = useState<'home' | 'play' | 'analysis' | 'review' | 'bots' | 'online' | 'training'>('home');
   const [onlineVisited, setOnlineVisited] = useState(false);
   const [initialGame] = useState(() => {
     const saved = account ? loadActiveGame() : null;
@@ -115,14 +171,33 @@ function App() {
   const drawOfferGuard = useRef(new DrawOfferGuard());
   const playerColor = useRef<Color>(initialGame.saved?.playerSide ?? 'white');
   const gameEnded = useRef(false);
+  const clockRemaining = useRef({ w: 0, b: 0 });
+  const clockLastTick = useRef(Date.now());
+  const clockStartedRef = useRef(false);
+  const premove = useRef<{ from: string; to: string; position: string } | null>(null);
+  const engineThinkingRef = useRef(false);
+  const requestBotMoveRef = useRef<(difficulty: number) => void>(() => {});
   const selectedSquare = useRef<Key | null>(null);
   const pointerOrigin = useRef<Key | null>(null);
   const illegalMoveTimeout = useRef<number | undefined>(undefined);
   const isEditingRef = useRef(false);
   const isStandardGame = useRef(true);
   const restoredGamePending = useRef(Boolean(initialGame.saved));
-  const [completedGames, setCompletedGames] = useState<SavedGame[]>(() => account ? loadGameHistory() : []);
+  const [completedGames, setCompletedGames] = useState<SavedGame[]>(() => loadGameHistory());
   const [playerSide, setPlayerSide] = useState<Color>(initialGame.saved?.playerSide ?? 'white');
+  const [boardOrientation, setBoardOrientation] = useState<Color>(initialGame.saved?.playerSide ?? 'white');
+  const [boardTheme, setBoardTheme] = useState<BoardTheme>(() => storedBoardTheme());
+  const [pieceTheme, setPieceTheme] = useState<PieceTheme>(() => storedPieceTheme());
+  const [soundEnabled, setSoundEnabled] = useState(() => window.localStorage.getItem(GAME_SOUND_KEY) === 'true');
+  const [timeControl, setTimeControl] = useState<LocalTimeControl>(() => storedTimeControl());
+  const [clockNow, setClockNow] = useState(Date.now());
+  const [clockStarted, setClockStarted] = useState(false);
+  const [promotionRequest, setPromotionRequest] = useState<{ from: string; to: string } | null>(null);
+  const [keyboardFrom, setKeyboardFrom] = useState('');
+  const [keyboardTo, setKeyboardTo] = useState('');
+  const [premoveLabel, setPremoveLabel] = useState('');
+  const [reviewPly, setReviewPly] = useState<number | null>(null);
+  const [gameNotice, setGameNotice] = useState('');
   const [level, setLevel] = useState(initialGame.saved?.level ?? 10);
   const [selectedBotId, setSelectedBotId] = useState<SelectableBotId | null>(
     () => account?.preferredBotId ?? null,
@@ -140,7 +215,12 @@ function App() {
   const [showRestoredNotice, setShowRestoredNotice] = useState(Boolean(initialGame.saved));
   const [finalOutcome, setFinalOutcome] = useState<FinalOutcome | null>(null);
   const [drawOfferState, setDrawOfferState] = useState<'idle' | 'analyzing' | 'declined' | 'error'>('idle');
-  const [reviewRequest, setReviewRequest] = useState<{ id: number; pgn: string } | null>(null);
+  const [reviewRequest, setReviewRequest] = useState<{
+    id: number;
+    pgn: string;
+    gameId?: string;
+  } | null>(null);
+  const [analysisRequest, setAnalysisRequest] = useState<{ id: number; pgn: string } | null>(null);
   const [editTurn, setEditTurn] = useState<'w' | 'b'>('w');
   const [selectedEditPiece, setSelectedEditPiece] = useState<{ type: 'p' | 'n' | 'b' | 'r' | 'q' | 'k'; color: 'w' | 'b' } | null>(null);
   const [eraseEditPiece, setEraseEditPiece] = useState(false);
@@ -153,32 +233,39 @@ function App() {
     illegalMoveTimeout.current = window.setTimeout(() => setIllegalMove(false), 1800);
   }, []);
 
+  useEffect(() => {
+    if (activePage !== 'review') setFinalOutcome(null);
+  }, [activePage]);
+
   const refreshBoard = useCallback(() => {
     const currentGame = game.current;
+    const displayedGame = reviewPly === null ? currentGame : currentGame.positionAtPly(reviewPly);
     const currentBoard = board.current;
     selectedSquare.current = null;
     if (!currentBoard) return;
-    const lastMove = currentGame.lastMove;
+    const lastMove = displayedGame.lastMove;
     currentBoard.set({
-      fen: currentGame.fen,
-      turnColor: currentGame.turn === 'w' ? 'white' : 'black',
-      check: currentGame.status === 'check',
+      fen: displayedGame.fen,
+      orientation: boardOrientation,
+      turnColor: displayedGame.turn === 'w' ? 'white' : 'black',
+      check: displayedGame.status === 'check',
       lastMove: lastMove ? [lastMove.from as Key, lastMove.to as Key] : undefined,
       movable: {
         color:
           isEditingRef.current
             ? undefined
-            : !currentGame.isGameOver &&
+            : reviewPly === null &&
+                !currentGame.isGameOver &&
                 !gameEnded.current &&
                 currentGame.turn === (playerColor.current === 'white' ? 'w' : 'b')
             ? playerColor.current
             : undefined,
-        dests: currentGame.getLegalDestinations() as Map<Key, Key[]>,
+        dests: displayedGame.getLegalDestinations() as Map<Key, Key[]>,
       },
     });
     setGameStatus(currentGame.status);
     setMoveCount(currentGame.getSanHistory().length);
-  }, []);
+  }, [boardOrientation, reviewPly]);
 
   const finishGame = useCallback((
     result: GameResult,
@@ -188,25 +275,35 @@ function App() {
   ) => {
     if (gameEnded.current) return;
     gameEnded.current = true;
+    clockStartedRef.current = false;
+    setClockStarted(false);
+    if (soundEnabled) playMoveSound('end');
     engine.current?.stop();
-    const pgn = exportPgn(
-      DEFAULT_POSITION,
-      movesForLine(game.current.getVerboseHistory()),
-    );
+    const pgn = exportPgn(game.current.baseFen, movesForLine(game.current.getVerboseHistory()));
     const finalPgn = pgnWithResult(pgn, result);
-    if (isStandardGame.current && account) {
+    let completedGameId: string | undefined;
+    const personality = PERSONALITY_BOTS.find((bot) => bot.id === selectedBotId);
+    const opponent = selectedBotId === ALIEN_GAMBIT_MASTER_ID
+      ? ALIEN_GAMBIT_MASTER.name
+      : personality?.name ?? `Stockfish · nível ${levelRef.current}`;
+    if (isStandardGame.current) {
       try {
-        setCompletedGames(saveCompletedGame(finalPgn, result, termination));
+        const savedGames = saveCompletedGame(finalPgn, result, termination, opponent);
+        setCompletedGames(savedGames);
+        completedGameId = savedGames.find((saved) =>
+          saved.status === 'completed' && saved.pgn === finalPgn,
+        )?.id;
       } catch (reason) {
         console.error('Não foi possível registrar o resultado da partida.', reason);
       }
+    }
+    if (isStandardGame.current && account) {
       const whiteScore: 0 | 0.5 | 1 = result === '1-0' ? 1 : result === '0-1' ? 0 : 0.5;
       const playerScore: 0 | 0.5 | 1 = playerColor.current === 'white'
         ? whiteScore
         : whiteScore === 0.5 ? 0.5 : whiteScore === 1 ? 0 : 1;
-      const selectedBot = PERSONALITY_BOTS.find((bot) => bot.id === selectedBotId);
       const configuredRating = Number(BOT_LEVELS[levelRef.current]?.elo.replace(/[^\d]/g, ''));
-      const opponentElo = selectedBot?.elo ??
+      const opponentElo = personality?.elo ??
         (Number.isFinite(configuredRating) && configuredRating > 0 ? configuredRating : null);
       try {
         setAccount(recordGameResult(account.id, playerScore, opponentElo));
@@ -215,15 +312,17 @@ function App() {
       }
     }
     setFinalOutcome({ title, details, result, termination, pgn: finalPgn });
+    setReviewRequest({ id: Date.now(), pgn: finalPgn, ...(completedGameId ? { gameId: completedGameId } : {}) });
+    setActivePage('review');
     setDrawOfferState('idle');
     refreshBoard();
-  }, [account, refreshBoard, selectedBotId]);
+  }, [account, refreshBoard, selectedBotId, soundEnabled]);
 
   const persistCurrentGame = useCallback(() => {
-    if (!account || !isStandardGame.current || gameEnded.current) return;
+    if (!isStandardGame.current || gameEnded.current) return;
 
     const moves = movesForLine(game.current.getVerboseHistory());
-    const pgn = moves.length > 0 ? exportPgn(DEFAULT_POSITION, moves) : '';
+    const pgn = moves.length > 0 ? exportPgn(game.current.baseFen, moves) : '';
     try {
       if (game.current.isGameOver) {
         const status = game.current.status;
@@ -246,23 +345,82 @@ function App() {
         return;
       }
 
-      setCompletedGames(saveInProgressGame(pgn, playerColor.current, levelRef.current));
+      const opponent = selectedBotId === ALIEN_GAMBIT_MASTER_ID
+        ? ALIEN_GAMBIT_MASTER.name
+        : PERSONALITY_BOTS.find((bot) => bot.id === selectedBotId)?.name ??
+          `Stockfish · nível ${levelRef.current}`;
+      setCompletedGames(saveInProgressGame(pgn, playerColor.current, levelRef.current, opponent));
     } catch (reason) {
       console.error('Não foi possível salvar a partida em andamento.', reason);
     }
-  }, [account, finishGame]);
+  }, [finishGame, selectedBotId]);
+
+  const commitClockForMove = useCallback((mover: 'w' | 'b') => {
+    if (timeControl.baseSeconds === 0) return;
+    const now = Date.now();
+    if (clockStartedRef.current) {
+      clockRemaining.current[mover] = Math.max(
+        0,
+        clockRemaining.current[mover] - (now - clockLastTick.current),
+      );
+      clockRemaining.current[mover] += timeControl.incrementSeconds * 1000;
+    } else {
+      clockStartedRef.current = true;
+      setClockStarted(true);
+    }
+    clockLastTick.current = now;
+    setClockNow(now);
+  }, [timeControl]);
 
   const applyEngineMove = useCallback((move: string) => {
     if (gameEnded.current) return;
+    const previousFen = game.current.fen;
+    const mover = game.current.turn;
     const from = move.slice(0, 2);
     const to = move.slice(2, 4);
     const promotion = move[4] ?? 'q';
     const result = game.current.play(from, to, promotion);
     if (result.ok) {
+      commitClockForMove(mover);
+      if (soundEnabled) {
+        playMoveSound(
+          game.current.status === 'check' || game.current.status === 'checkmate'
+            ? 'check'
+            : result.move.isCapture() ? 'capture' : 'move',
+        );
+      }
       refreshBoard();
       persistCurrentGame();
+      const queued = premove.current;
+      if (queued) {
+        premove.current = null;
+        if (queued.position === previousFen && game.current.turn ===
+          (playerColor.current === 'white' ? 'w' : 'b')) {
+          const premoveResult = game.current.play(queued.from, queued.to);
+          if (premoveResult.ok) {
+            commitClockForMove(game.current.turn === 'w' ? 'b' : 'w');
+            if (soundEnabled) {
+              playMoveSound(
+                game.current.status === 'check' || game.current.status === 'checkmate' ? 'check' :
+                  premoveResult.move.isCapture() ? 'capture' : 'move',
+              );
+            }
+            setPremoveLabel('');
+            refreshBoard();
+            persistCurrentGame();
+            if (!game.current.isGameOver) requestBotMoveRef.current(level);
+          } else {
+            setPremoveLabel('Pré-jogada cancelada: lance inválido nesta posição.');
+          }
+        } else {
+          setPremoveLabel('Pré-jogada cancelada: a posição mudou.');
+        }
+      }
+    } else if (premove.current) {
+      premove.current = null;
+      setPremoveLabel('Pré-jogada cancelada: a posição mudou.');
     }
-  }, [persistCurrentGame, refreshBoard]);
+  }, [commitClockForMove, level, persistCurrentGame, refreshBoard, soundEnabled]);
 
   const requestBotMove = useCallback((difficulty: number, botId = selectedBotId) => {
     const legalMoves = game.current.legalMoves.map(
@@ -286,25 +444,37 @@ function App() {
     }
     engine.current?.search(game.current.fen, difficulty, legalMoves);
   }, [selectedBotId]);
+  requestBotMoveRef.current = (difficulty) => requestBotMove(difficulty);
 
   const makeMove = useCallback(
-    (from: string, to: string) => {
-      if (isEditingRef.current || gameEnded.current) return;
+    (from: string, to: string, promotion = 'q') => {
+      if (isEditingRef.current || gameEnded.current || reviewPly !== null) return;
       setIllegalMove(false);
-      const result = game.current.play(from, to);
+      const mover = game.current.turn;
+      const result = game.current.play(from, to, promotion);
       if (!result.ok) {
         showIllegalMove();
         refreshBoard();
         return;
       }
 
+      premove.current = null;
+      setPremoveLabel('');
+      commitClockForMove(mover);
+      if (soundEnabled) {
+        playMoveSound(
+          game.current.status === 'check' || game.current.status === 'checkmate'
+            ? 'check'
+            : result.move.isCapture() ? 'capture' : 'move',
+        );
+      }
       refreshBoard();
       persistCurrentGame();
       if (!game.current.isGameOver && game.current.turn !== (playerColor.current === 'white' ? 'w' : 'b')) {
         requestBotMove(level);
       }
     },
-    [level, persistCurrentGame, refreshBoard, requestBotMove, showIllegalMove],
+    [commitClockForMove, level, persistCurrentGame, refreshBoard, requestBotMove, reviewPly, showIllegalMove, soundEnabled],
   );
 
   useEffect(() => {
@@ -337,7 +507,14 @@ function App() {
 
   useEffect(() => {
     const stockfish = new StockfishEngine(
-      setEngineState,
+      (state) => {
+        engineThinkingRef.current = state === 'thinking';
+        setEngineState(state);
+        if (state !== 'thinking' && premove.current && state === 'error') {
+          premove.current = null;
+          setPremoveLabel('Pré-jogada cancelada: o motor não conseguiu responder.');
+        }
+      },
     applyEngineMove,
     );
     engine.current = stockfish;
@@ -348,17 +525,76 @@ function App() {
   }, [applyEngineMove]);
 
   useEffect(() => {
+    window.localStorage.setItem(GAME_TIME_CONTROL_KEY, timeControl.id);
+  }, [timeControl]);
+
+  useEffect(() => {
+    if (clockStartedRef.current || moveCount > 0) return;
+    const initialTime = timeControl.baseSeconds * 1000;
+    clockRemaining.current = { w: initialTime, b: initialTime };
+    clockLastTick.current = Date.now();
+    setClockNow(Date.now());
+  }, [moveCount, timeControl]);
+
+  useEffect(() => {
+    if (!clockStarted || timeControl.baseSeconds === 0) return;
+    const timer = window.setInterval(() => {
+      const now = Date.now();
+      setClockNow(now);
+      if (gameEnded.current || game.current.isGameOver) return;
+      const side = game.current.turn;
+      const remaining = clockRemaining.current[side] - (now - clockLastTick.current);
+      if (remaining <= 0) {
+        clockRemaining.current[side] = 0;
+        const winner = side === 'w' ? 'black' : 'white';
+        const draw = game.current.isInsufficientMaterial;
+        finishGame(
+          draw ? '1/2-1/2' : winner === 'white' ? '1-0' : '0-1',
+          'timeout',
+          draw ? 'Empate por tempo' : 'Vitória pelo tempo',
+          draw ? 'O relógio zerou, mas o adversário não tinha material para dar mate.' : `Vitória das ${winner === 'white' ? 'brancas' : 'pretas'} pelo tempo.`,
+        );
+      }
+    }, 100);
+    return () => window.clearInterval(timer);
+  }, [clockStarted, finishGame, moveCount, timeControl]);
+
+  useEffect(() => {
+    window.localStorage.setItem(GAME_BOARD_THEME_KEY, boardTheme);
+  }, [boardTheme]);
+
+  useEffect(() => {
+    window.localStorage.setItem(GAME_PIECE_THEME_KEY, pieceTheme);
+  }, [pieceTheme]);
+
+  useEffect(() => {
+    window.localStorage.setItem(GAME_SOUND_KEY, String(soundEnabled));
+  }, [soundEnabled]);
+
+  useEffect(() => {
     if (!boardElement.current || activePage !== 'play') return;
+    const displayedGame = reviewPly === null ? game.current : game.current.positionAtPly(reviewPly);
     const chessground = Chessground(boardElement.current, {
-      fen: game.current.fen,
-      orientation: playerSide,
+      fen: displayedGame.fen,
+      orientation: boardOrientation,
       coordinates: true,
       animation: { enabled: true, duration: 180 },
       movable: {
         color: 'white',
-        dests: game.current.getLegalDestinations() as Map<Key, Key[]>,
+        dests: displayedGame.getLegalDestinations() as Map<Key, Key[]>,
         events: {
-          after: (origin, destination) => makeMove(origin, destination),
+            after: (origin, destination) => {
+              const piece = game.current.getPiece(origin);
+              if (
+                piece?.type === 'p' &&
+                ((piece.color === 'w' && destination[1] === '8') ||
+                  (piece.color === 'b' && destination[1] === '1'))
+              ) {
+                setPromotionRequest({ from: origin, to: destination });
+                return;
+              }
+              makeMove(origin, destination);
+            },
         },
       },
       draggable: { enabled: !isEditingPosition, showGhost: true },
@@ -377,8 +613,8 @@ function App() {
 
       const column = Math.floor(((point.clientX - rect.left) / rect.width) * 8);
       const row = Math.floor(((point.clientY - rect.top) / rect.height) * 8);
-      const file = playerSide === 'white' ? column : 7 - column;
-      const rank = playerSide === 'white' ? 7 - row : row;
+      const file = boardOrientation === 'white' ? column : 7 - column;
+      const rank = boardOrientation === 'white' ? 7 - row : row;
       return `${'abcdefgh'[file]}${rank + 1}` as Key;
     };
     const onPointerDown = (event: MouseEvent | TouchEvent) => {
@@ -392,6 +628,8 @@ function App() {
         selectedSquare.current = null;
         return;
       }
+
+      if (reviewPly !== null) return;
 
       if (isEditingPosition) {
         if (eraseEditPiece) {
@@ -412,6 +650,28 @@ function App() {
       }
 
       const legalDestinations = game.current.getLegalDestinations() as Map<Key, Key[]>;
+      if (engineThinkingRef.current) {
+        const selected = selectedSquare.current;
+        if (
+          selected &&
+          selected !== destination &&
+          game.current.getPieceColor(selected) === (playerColor.current === 'white' ? 'w' : 'b')
+        ) {
+          premove.current = { from: selected, to: destination, position: game.current.fen };
+          setPremoveLabel(`Pré-jogada preparada: ${selected}–${destination}. Será validada após o lance do bot.`);
+          selectedSquare.current = null;
+          board.current?.selectSquare(null);
+          return;
+        }
+        if (
+          origin === destination &&
+          game.current.getPieceColor(destination) === (playerColor.current === 'white' ? 'w' : 'b')
+        ) {
+          selectedSquare.current = destination;
+          board.current?.selectSquare(destination);
+          return;
+        }
+      }
       if (origin && origin !== destination && game.current.getPieceColor(origin)) {
         if (!legalDestinations.has(origin)) {
           selectedSquare.current = null;
@@ -462,9 +722,10 @@ function App() {
       chessground.destroy();
       board.current = null;
     };
-  }, [activePage, eraseEditPiece, isEditingPosition, makeMove, playerSide, refreshBoard, selectedEditPiece, showIllegalMove]);
+  }, [activePage, boardOrientation, eraseEditPiece, isEditingPosition, makeMove, refreshBoard, reviewPly, selectedEditPiece, showIllegalMove]);
 
   const startNewGame = (side: Color = playerSide, botId: SelectableBotId | null = selectedBotId) => {
+    setActivePage('play');
     engine.current?.stop();
     isEditingRef.current = false;
     isStandardGame.current = true;
@@ -472,11 +733,24 @@ function App() {
     setShowRestoredNotice(false);
     gameEnded.current = false;
     setFinalOutcome(null);
+    setPromotionRequest(null);
+    setReviewPly(null);
+    premove.current = null;
+    setPremoveLabel('');
+    clockRemaining.current = {
+      w: timeControl.baseSeconds * 1000,
+      b: timeControl.baseSeconds * 1000,
+    };
+    clockStartedRef.current = side === 'black' && timeControl.baseSeconds > 0;
+    setClockStarted(clockStartedRef.current);
+    clockLastTick.current = Date.now();
+    setClockNow(Date.now());
     drawOfferGuard.current.reset();
     setDrawOfferState('idle');
     setIsEditingPosition(false);
     playerColor.current = side;
     setPlayerSide(side);
+    setBoardOrientation(side);
     setSelectedBotId(botId);
     game.current.reset();
     setIllegalMove(false);
@@ -488,8 +762,83 @@ function App() {
     }
   };
 
+  const undoOneMove = () => {
+    engine.current?.stop();
+    engineThinkingRef.current = false;
+    const playerTurn = playerColor.current === 'white' ? 'w' : 'b';
+    let undone = false;
+    do {
+      if (!game.current.undo()) break;
+      undone = true;
+    } while (game.current.turn !== playerTurn);
+    if (!undone) return;
+    gameEnded.current = false;
+    setFinalOutcome(null);
+    setPromotionRequest(null);
+    setReviewPly(null);
+    premove.current = null;
+    setPremoveLabel('');
+    clockStartedRef.current = false;
+    setClockStarted(false);
+    const initialTime = timeControl.baseSeconds * 1000;
+    clockRemaining.current = { w: initialTime, b: initialTime };
+    clockLastTick.current = Date.now();
+    setClockNow(Date.now());
+    drawOfferGuard.current.reset();
+    refreshBoard();
+    persistCurrentGame();
+    if (game.current.turn !== playerTurn && !game.current.isGameOver) {
+      clockStartedRef.current = timeControl.baseSeconds > 0;
+      setClockStarted(clockStartedRef.current);
+      requestBotMove(level);
+    }
+  };
+
+  const restartGame = () => {
+    if (game.current.getSanHistory().length > 0 &&
+      !window.confirm('Reiniciar a partida e apagar os lances atuais?')) return;
+    startNewGame();
+  };
+
+  const copyGamePgn = async () => {
+    const rawPgn = exportPgn(game.current.baseFen, movesForLine(game.current.getVerboseHistory()));
+    const pgn = finalOutcome ? pgnWithResult(rawPgn, finalOutcome.result) : rawPgn;
+    try {
+      await navigator.clipboard.writeText(pgn);
+      setGameNotice('PGN copiado.');
+    } catch (reason) {
+      console.error('Não foi possível copiar o PGN.', reason);
+      setGameNotice('Não foi possível copiar. Use Análise para exportar/baixar o PGN.');
+    }
+  };
+
+  const downloadGamePgn = () => {
+    const rawPgn = exportPgn(game.current.baseFen, movesForLine(game.current.getVerboseHistory()));
+    const pgn = finalOutcome ? pgnWithResult(rawPgn, finalOutcome.result) : rawPgn;
+    const url = URL.createObjectURL(new Blob([pgn], { type: 'application/x-chess-pgn;charset=utf-8' }));
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = `xadrez-${new Date().toISOString().slice(0, 10)}.pgn`;
+    link.click();
+    URL.revokeObjectURL(url);
+    setGameNotice('PGN baixado.');
+  };
+
+  const analyzeCurrentGame = () => {
+    const pgn = exportPgn(game.current.baseFen, movesForLine(game.current.getVerboseHistory()));
+    setAnalysisRequest({ id: Date.now(), pgn });
+    setActivePage('analysis');
+  };
+
   const beginPositionEditing = () => {
     engine.current?.stop();
+    game.current.resetToPosition(game.current.fen);
+    gameEnded.current = false;
+    setFinalOutcome(null);
+    clockStartedRef.current = false;
+    setClockStarted(false);
+    premove.current = null;
+    setPremoveLabel('');
     isStandardGame.current = false;
     isEditingRef.current = true;
     setIsEditingPosition(true);
@@ -503,12 +852,13 @@ function App() {
     isEditingRef.current = false;
     setIsEditingPosition(false);
     game.current.setNextTurn(editTurn);
+    game.current.resetToPosition(game.current.fen);
     setSelectedEditPiece(null);
     setEraseEditPiece(false);
     refreshBoard();
     if (
       editTurn !== (playerSide === 'white' ? 'w' : 'b') &&
-      (engineState === 'ready' || level === 0)
+      (engineState === 'ready' || level === 0 || selectedBotId !== null)
     ) {
       requestBotMove(level);
     }
@@ -544,6 +894,23 @@ function App() {
   const botName = selectedBot?.name ?? (level === 0 ? 'Bot aleatório' : `Stockfish · nível ${level}`);
   const engineThinking = engineState === 'thinking';
   const moveHistory = game.current.getVerboseHistory();
+  const legalMoveCandidates = game.current.legalMoves;
+  const keyboardOrigins = [...new Set(legalMoveCandidates.map((move) => move.from))];
+  const keyboardDestinations = legalMoveCandidates
+    .filter((move) => move.from === keyboardFrom)
+    .map((move) => move.to);
+  const visibleHistory = reviewPly === null ? moveHistory : moveHistory.slice(0, reviewPly);
+  const captured = capturedMaterial(visibleHistory);
+  const openingName = identifyOpening(visibleHistory.map((move) => move.san));
+  const clockValue = (side: 'w' | 'b') => {
+    if (timeControl.baseSeconds === 0) return '—';
+    const elapsed = clockStartedRef.current &&
+      !gameEnded.current &&
+      game.current.turn === side
+      ? clockNow - clockLastTick.current
+      : 0;
+    return formatClock(clockRemaining.current[side] - elapsed);
+  };
   const pieceNames: Record<string, string> = {
     p: 'Peão',
     n: 'Cavalo',
@@ -656,7 +1023,7 @@ function App() {
   const continueAsGuest = () => {
     setAccount(null);
     setGuest(true);
-    setCompletedGames([]);
+    setCompletedGames(loadGameHistory());
     setSelectedBotId(null);
     game.current = new ChessGame();
     playerColor.current = 'white';
@@ -676,7 +1043,7 @@ function App() {
     engine.current?.stop();
     setAccount(null);
     setGuest(false);
-    setCompletedGames([]);
+    setCompletedGames(loadGameHistory());
     setProfileOpen(false);
     setActivePage('home');
   };
@@ -761,6 +1128,13 @@ function App() {
           >
             Revisar Partida
           </button>
+          <button
+            className={`main-nav-button ${activePage === 'training' ? 'active' : ''}`}
+            aria-current={activePage === 'training' ? 'page' : undefined}
+            onClick={() => setActivePage('training')}
+          >
+            Treino
+          </button>
         </nav>
         <div className="account-header">
           <button className="account-profile-button" onClick={() => setProfileOpen(true)}>
@@ -784,7 +1158,7 @@ function App() {
             <p>
               {account
                 ? `Olá, ${account.displayName}. Seu progresso fica salvo neste navegador.`
-                : 'Convidado: suas partidas e estatísticas não serão salvas.'}
+                : 'Convidado: partidas salvas localmente; perfil e rating pessoal ficam indisponíveis.'}
             </p>
           </div>
         </div>
@@ -825,6 +1199,12 @@ function App() {
             <span className="home-option-title">Revisar partida</span>
             <span className="home-option-copy">Revise jogos salvos ou cole um PGN para receber um relatório de lances.</span>
             <span className="home-option-action">Abrir revisão →</span>
+          </button>
+          <button className="home-option" onClick={() => setActivePage('training')}>
+            <span className="home-option-icon" aria-hidden="true">♟</span>
+            <span className="home-option-title">Treino tático</span>
+            <span className="home-option-copy">Pratique xeque-mate em um lance com posições verificadas pelo motor de regras.</span>
+            <span className="home-option-action">Resolver exercícios →</span>
           </button>
         </div>
 
@@ -867,9 +1247,99 @@ function App() {
             </div>
             {engineThinking && <span className="thinking-dot" aria-label="Pensando" />}
           </div>
-          <div className="board-frame">
-            <div ref={boardElement} className="chess-board" aria-label="Tabuleiro de xadrez" />
+          <div className={`board-frame board-theme-${boardTheme} piece-theme-${pieceTheme}`}>
+            <div
+              ref={boardElement}
+              className="chess-board"
+              aria-label="Tabuleiro de xadrez. Use as casas destacadas para escolher lances legais."
+              role="application"
+            />
           </div>
+          {timeControl.baseSeconds > 0 && (
+            <div className="game-clocks" aria-label="Relógio de xadrez">
+              <span className={game.current.turn === 'w' && clockStarted ? 'active' : ''}>Brancas <strong>{clockValue('w')}</strong></span>
+              <span className={game.current.turn === 'b' && clockStarted ? 'active' : ''}>Pretas <strong>{clockValue('b')}</strong></span>
+            </div>
+          )}
+          <div className="game-board-actions">
+            <button type="button" onClick={() => setBoardOrientation((side) => side === 'white' ? 'black' : 'white')}>
+              Virar tabuleiro
+            </button>
+            <button
+              type="button"
+              onClick={undoOneMove}
+              disabled={moveCount === 0 || gameEnded.current || isEditingPosition}
+            >
+              Desfazer lance
+            </button>
+            <button type="button" onClick={restartGame}>Reiniciar</button>
+          </div>
+          <details className="keyboard-move-controls">
+            <summary>Jogar usando teclado ou leitor de tela</summary>
+            <div className="keyboard-move-fields">
+              <label>
+                Origem
+                <select
+                  className="control-select"
+                  value={keyboardFrom}
+                  onChange={(event) => {
+                    setKeyboardFrom(event.target.value);
+                    setKeyboardTo('');
+                  }}
+                  disabled={engineThinking || gameEnded.current || reviewPly !== null}
+                >
+                  <option value="">Escolher casa</option>
+                  {keyboardOrigins.map((square) => <option key={square} value={square}>{square}</option>)}
+                </select>
+              </label>
+              <label>
+                Destino
+                <select
+                  className="control-select"
+                  value={keyboardTo}
+                  onChange={(event) => setKeyboardTo(event.target.value)}
+                  disabled={!keyboardFrom || engineThinking || gameEnded.current || reviewPly !== null}
+                >
+                  <option value="">Escolher casa</option>
+                  {keyboardDestinations.map((square) => <option key={square} value={square}>{square}</option>)}
+                </select>
+              </label>
+              <button
+                type="button"
+                className="primary-button"
+                disabled={!keyboardFrom || !keyboardTo || engineThinking || gameEnded.current || reviewPly !== null}
+                onClick={() => {
+                  const move = legalMoveCandidates.find(
+                    (candidate) => candidate.from === keyboardFrom && candidate.to === keyboardTo,
+                  );
+                  if (!move) return;
+                  if (move.promotion) setPromotionRequest({ from: keyboardFrom, to: keyboardTo });
+                  else makeMove(keyboardFrom, keyboardTo);
+                  setKeyboardFrom('');
+                  setKeyboardTo('');
+                }}
+              >
+                Jogar lance
+              </button>
+            </div>
+          </details>
+          <div className="captured-material" aria-label="Peças capturadas">
+            <span>Tomadas pelas brancas <strong>{captured.white.join(' ') || '—'}</strong></span>
+            <span>Tomadas pelas pretas <strong>{captured.black.join(' ') || '—'}</strong></span>
+          </div>
+          {openingName && <p className="opening-label">Abertura: {openingName}</p>}
+          {reviewPly !== null && (
+            <p className="history-review-banner" role="status">
+              Revendo após {reviewPly} {reviewPly === 1 ? 'lance' : 'lances'}.
+              <button onClick={() => setReviewPly(null)}>Voltar à posição atual</button>
+            </p>
+          )}
+          {moveCount > 0 && (
+            <button className="history-start-button" onClick={() => setReviewPly(0)}>
+              Rever posição inicial
+            </button>
+          )}
+          {premoveLabel && <p className="premove-status" role="status">{premoveLabel}</p>}
           <div className="mt-3 flex items-center justify-between text-xs text-[#8f8d89]">
             <span>{playerSide === 'white' ? '♙ Brancas' : '♟ Pretas'} — você</span>
             <span>{moveCount === 0 ? 'Nova partida' : `${Math.ceil(moveCount / 2)} lances`}</span>
@@ -994,25 +1464,82 @@ function App() {
                 Array.from({ length: Math.ceil(moveHistory.length / 2) }, (_, index) => {
                   const whiteMove = moveHistory[index * 2];
                   const blackMove = moveHistory[index * 2 + 1];
-                  const renderMove = (move: typeof moveHistory[number]) => (
-                    <div className="move-detail">
+                  const renderMove = (move: typeof moveHistory[number], ply: number) => (
+                    <button
+                      type="button"
+                      className={`move-detail move-history-button ${reviewPly === ply ? 'active' : ''}`}
+                      onClick={() => setReviewPly(ply)}
+                      aria-label={`Rever após o lance ${ply}: ${move.san}`}
+                    >
                       <span className="move-san">{move.san}</span>
                       <span className="move-route" title={`${pieceNames[move.piece]} de ${move.from} para ${move.to}`}>
                         {move.from} → {move.to}
                       </span>
-                    </div>
+                    </button>
                   );
 
                   return (
                     <div className="move-row" key={index}>
                       <span className="move-number">{index + 1}.</span>
-                      {whiteMove ? renderMove(whiteMove) : <span />}
-                      {blackMove ? renderMove(blackMove) : <span />}
+                      {whiteMove ? renderMove(whiteMove, index * 2 + 1) : <span />}
+                      {blackMove ? renderMove(blackMove, index * 2 + 2) : <span />}
                     </div>
                   );
                 })
               )}
             </div>
+          </div>
+
+          <label className="mb-2 block text-xs font-semibold text-[#c5c3bd]" htmlFor="game-time-control">
+            Relógio (próxima partida)
+          </label>
+          <select
+            id="game-time-control"
+            className="control-select mb-4"
+            value={timeControl.id}
+            disabled={clockStarted || moveCount > 0}
+            onChange={(event) => {
+              const next = LOCAL_TIME_CONTROLS.find((control) => control.id === event.target.value);
+              if (next) setTimeControl(next);
+            }}
+          >
+            {LOCAL_TIME_CONTROLS.map((control) => (
+              <option key={control.id} value={control.id}>{control.label}</option>
+            ))}
+          </select>
+
+          <div className="game-preferences">
+            <label>
+              <span>Tabuleiro</span>
+              <select
+                className="control-select"
+                value={boardTheme}
+                onChange={(event) => setBoardTheme(event.target.value as BoardTheme)}
+              >
+                <option value="classic">Clássico</option>
+                <option value="ocean">Oceano</option>
+                <option value="high-contrast">Alto contraste</option>
+              </select>
+            </label>
+            <label>
+              <span>Peças</span>
+              <select
+                className="control-select"
+                value={pieceTheme}
+                onChange={(event) => setPieceTheme(event.target.value as PieceTheme)}
+              >
+                <option value="classic">Clássicas</option>
+                <option value="high-contrast">Alto contraste</option>
+              </select>
+            </label>
+            <label className="sound-toggle">
+              <input
+                type="checkbox"
+                checked={soundEnabled}
+                onChange={(event) => setSoundEnabled(event.target.checked)}
+              />
+              Sons de lances e partida
+            </label>
           </div>
 
           <label className="mb-2 block text-xs font-semibold text-[#c5c3bd]" htmlFor="side">
@@ -1083,6 +1610,12 @@ function App() {
               </button>
             </div>
           )}
+          <div className="game-board-actions game-export-actions">
+            <button type="button" onClick={() => void copyGamePgn()}>Copiar PGN</button>
+            <button type="button" onClick={downloadGamePgn}>Baixar PGN</button>
+            <button type="button" onClick={analyzeCurrentGame}>Analisar posição/partida</button>
+          </div>
+          {gameNotice && <p className="game-notice" role="status">{gameNotice}</p>}
           {drawOfferState === 'declined' && (
             <p className="mt-2 text-center text-xs text-[#e7b45a]" role="status">
               O bot recusou o empate.
@@ -1118,7 +1651,7 @@ function App() {
           )}
         </aside>
       </div>
-      <AnalysisPage active={activePage === 'analysis'} />
+      <AnalysisPage active={activePage === 'analysis'} initialPgn={analysisRequest} />
       {onlineVisited && (
         <div className={activePage === 'online' ? '' : 'hidden'}>
           <Suspense fallback={<p className="platform-page online-page" role="status">Carregando modo online…</p>}>
@@ -1131,6 +1664,9 @@ function App() {
         history={completedGames}
         reviewRequest={reviewRequest}
       />
+      <div className={activePage === 'training' ? '' : 'hidden'}>
+        <TrainingPage active={activePage === 'training'} />
+      </div>
       {profileOpen && (
         <ProfilePanel
           profile={account}
@@ -1138,7 +1674,7 @@ function App() {
           onUpdate={setAccount}
         />
       )}
-      {finalOutcome && (
+      {finalOutcome && activePage === 'play' && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4">
           <section
             className="w-full max-w-md rounded-2xl border border-white/10 bg-[#211f1c] p-6 text-center shadow-2xl"
@@ -1164,16 +1700,57 @@ function App() {
               </button>
               <button
                 className="edit-position-button"
-                disabled={game.current.getSanHistory().length === 0}
                 onClick={() => {
-                  setReviewRequest({ id: Date.now(), pgn: finalOutcome.pgn });
                   setFinalOutcome(null);
                   setActivePage('review');
                 }}
               >
-                Analisar Partida
+                Ver análise em andamento
               </button>
             </div>
+          </section>
+        </div>
+      )}
+      {promotionRequest && (
+        <div className="promotion-overlay" role="presentation">
+          <section
+            className="promotion-dialog"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="promotion-title"
+          >
+            <h2 id="promotion-title">Escolha a peça da promoção</h2>
+            <div className="promotion-options">
+              {([
+                ['q', 'Dama'],
+                ['r', 'Torre'],
+                ['b', 'Bispo'],
+                ['n', 'Cavalo'],
+              ] as const).map(([piece, name]) => (
+                <button
+                  type="button"
+                  key={piece}
+                  aria-label={`Promover a ${name}`}
+                  onClick={() => {
+                    makeMove(promotionRequest.from, promotionRequest.to, piece);
+                    setPromotionRequest(null);
+                  }}
+                >
+                  {PROMOTION_SYMBOLS[playerSide][piece]}
+                  <span>{name}</span>
+                </button>
+              ))}
+            </div>
+            <button
+              type="button"
+              className="promotion-cancel"
+              onClick={() => {
+                setPromotionRequest(null);
+                refreshBoard();
+              }}
+            >
+              Cancelar
+            </button>
           </section>
         </div>
       )}

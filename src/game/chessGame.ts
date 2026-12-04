@@ -12,10 +12,18 @@ export type MoveResult =
   | { ok: false };
 
 export class ChessGame {
-  private readonly chess = new Chess();
+  private readonly chess: Chess;
+
+  constructor(fen?: string) {
+    this.chess = fen ? new Chess(fen) : new Chess();
+  }
 
   get fen(): string {
     return this.chess.fen();
+  }
+
+  get baseFen(): string {
+    return this.chess.history({ verbose: true })[0]?.before ?? this.chess.fen();
   }
 
   get turn(): Color {
@@ -32,6 +40,10 @@ export class ChessGame {
 
   get isGameOver(): boolean {
     return this.chess.isGameOver();
+  }
+
+  get isInsufficientMaterial(): boolean {
+    return this.chess.isInsufficientMaterial();
   }
 
   get lastMove(): Move | undefined {
@@ -102,8 +114,25 @@ export class ChessGame {
     }
   }
 
+  undo(): Move | undefined {
+    return this.chess.undo() ?? undefined;
+  }
+
+  positionAtPly(ply: number): ChessGame {
+    const history = this.getVerboseHistory();
+    const boundedPly = Math.max(0, Math.min(history.length, Math.trunc(ply)));
+    const fen = boundedPly === 0
+      ? history[0]?.before
+      : history[boundedPly - 1]?.after;
+    return new ChessGame(fen);
+  }
+
   reset(): void {
     this.chess.reset();
+  }
+
+  resetToPosition(fen: string): void {
+    this.chess.load(fen);
   }
 
   getSanHistory(): string[] {

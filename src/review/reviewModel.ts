@@ -10,7 +10,7 @@ export type MoveGrade =
   | 'missed-chance'
   | 'capivarada';
 
-export type GameEndReason = 'checkmate' | 'stalemate' | 'draw' | 'resignation' | 'agreement';
+export type GameEndReason = 'checkmate' | 'stalemate' | 'draw' | 'resignation' | 'agreement' | 'timeout';
 
 export interface ReviewPosition {
   fen: string;
@@ -57,26 +57,78 @@ export interface SavedGame {
   date: string;
   result: string;
   pgn: string;
+  opponent?: string;
+  startingFen?: string;
+  moves?: SavedGameMove[];
   status?: 'in-progress' | 'completed';
   playerSide?: 'white' | 'black';
   level?: number;
   termination?: GameEndReason;
 }
 
+export interface SavedGameMove {
+  ply: number;
+  color: 'w' | 'b';
+  from: string;
+  to: string;
+  san: string;
+  flags: string;
+  fenBefore: string;
+  fenAfter: string;
+  promotion?: string;
+  captured?: string;
+  enPassant: boolean;
+}
+
 export const REVIEW_HISTORY_KEY = 'xadrez-base-review-history';
 
+export const REVIEW_GRADE_THRESHOLDS = {
+  bestMoveMaxLoss: 10,
+  excellentMaxLoss: 30,
+  goodMaxLoss: 80,
+  inaccuracyMaxLoss: 150,
+  errorMaxLoss: 300,
+} as const;
+
+export function boundReviewPly(ply: number, positionCount: number): number {
+  const maximum = Number.isFinite(positionCount)
+    ? Math.max(0, Math.trunc(positionCount) - 1)
+    : 0;
+  const safePly = Number.isFinite(ply) ? Math.trunc(ply) : 0;
+  return Math.max(0, Math.min(maximum, safePly));
+}
+
+export function reviewEmptyState(
+  historyCount: number,
+  error: string,
+): { title: string; description: string } {
+  if (error) {
+    return { title: 'Não foi possível carregar esta partida', description: error };
+  }
+  if (historyCount === 0) {
+    return {
+      title: 'Nenhuma partida salva neste navegador',
+      description: 'Jogue uma partida com um bot ou importe um PGN para iniciar uma revisão.',
+    };
+  }
+  return {
+    title: 'Nenhuma partida selecionada',
+    description: 'Escolha uma partida do histórico ou importe um PGN válido com pelo menos um lance.',
+  };
+}
+
 const GRADE_LABELS: Record<MoveGrade, string> = {
-  brilliant: 'BRILHANTE',
+  brilliant: 'MELHOR LANCE',
   excellent: 'EXCELENTE',
   good: 'BOM',
-  great: 'ÓTIMO',
+  great: 'IMPRECISÃO',
   error: 'ERRO',
-  'missed-chance': 'CHANCE PERDIDA',
-  capivarada: 'CAPIVARADA',
+  'missed-chance': 'IMPRECISÃO',
+  capivarada: 'ERRO GRAVE',
 };
 
 const GRADE_ICONS: Record<MoveGrade, string> = {
-  brilliant: '✦',
+  brilliant: '★',
   excellent: '✓',
   good: '✓',
   great: '●',
@@ -183,29 +235,38 @@ function classifyMove(
   isOnlyMove: boolean,
   isTopThree: boolean,
   isBestMove: boolean,
-): { grade: MoveGrade; centipawnLoss: number } {
-  if (move.san.includes('#')) return { grade: 'excellent', centipawnLoss: 0 };
+): { grade: MoveGrade; centipawnLoss: number } | null {
   const beforeScore = scoreForMover(before.evaluation, before.turn, move.color);
   const afterScore = scoreAfterForMover(after.evaluation, after.turn, move.color);
   if (beforeScore === null || afterScore === null) {
-    return { grade: 'great', centipawnLoss: 0 };
+    return null;
   }
 
+  if (move.san.includes('#')) return { grade: 'brilliant', centipawnLoss: 0 };
   const centipawnLoss = Math.max(0, Math.round(beforeScore - afterScore));
   if (after.evaluation?.scoreType === 'mate' && afterScore < 0) {
+    const mateLoss = Math.max(centipawnLoss, 1000);
     return {
-      grade: beforeScore >= 150 ? 'missed-chance' : 'capivarada',
-      centipawnLoss: Math.max(centipawnLoss, 1000),
+      grade: mateLoss > REVIEW_GRADE_THRESHOLDS.errorMaxLoss ? 'capivarada' : 'error',
+      centipawnLoss: mateLoss,
     };
   }
-  if (isBestMove && centipawnLoss <= 10) return { grade: 'excellent', centipawnLoss };
-  if (isOnlyMove && centipawnLoss <= 20) return { grade: 'excellent', centipawnLoss };
-  if (isTopThree && centipawnLoss <= 30) return { grade: 'good', centipawnLoss };
-  if (centipawnLoss <= 80) return { grade: 'great', centipawnLoss };
-  if (beforeScore >= 150 && afterScore <= 100 && centipawnLoss < 200) {
-    return { grade: 'missed-chance', centipawnLoss };
+  if (isBestMove && centipawnLoss <= REVIEW_GRADE_THRESHOLDS.bestMoveMaxLoss) {
+    return { grade: 'brilliant', centipawnLoss };
   }
-  if (centipawnLoss <= 200) return { grade: 'error', centipawnLoss };
+  if (
+    (isOnlyMove || isTopThree || isBestMove) &&
+    centipawnLoss <= REVIEW_GRADE_THRESHOLDS.excellentMaxLoss
+  ) return { grade: 'excellent', centipawnLoss };
+  if (centipawnLoss <= REVIEW_GRADE_THRESHOLDS.goodMaxLoss) {
+    return { grade: 'good', centipawnLoss };
+  }
+  if (centipawnLoss <= REVIEW_GRADE_THRESHOLDS.inaccuracyMaxLoss) {
+    return { grade: 'great', centipawnLoss };
+  }
+  if (centipawnLoss <= REVIEW_GRADE_THRESHOLDS.errorMaxLoss) {
+    return { grade: 'error', centipawnLoss };
+  }
   return { grade: 'capivarada', centipawnLoss };
 }
 
@@ -246,27 +307,15 @@ function isSacrifice(baseFen: string, moves: AnalysisMove[], ply: number): boole
 }
 
 function moveExplanation(
-  move: AnalysisMove,
   grade: MoveGrade,
   centipawnLoss: number,
   bestMove: string | null,
 ): string {
+  const loss = (centipawnLoss / 100).toFixed(2);
   if (grade === 'brilliant') {
-    return 'Sacrifício tático encontrado pelo Stockfish que mantém a melhor avaliação da posição.';
+    return `Este lance corresponde à melhor jogada indicada pelo Stockfish, com perda estimada de ${loss} peões nesta análise.`;
   }
-  if (grade === 'missed-chance') {
-    return `Este lance deixou escapar uma posição vencedora e perde aproximadamente ${(centipawnLoss / 100).toFixed(1)} pontos; a melhor continuação era ${bestMove ?? 'a linha principal'}.`;
-  }
-  if (grade === 'error' || grade === 'capivarada') {
-    return `Este lance perde aproximadamente ${(centipawnLoss / 100).toFixed(1)} pontos de avaliação em comparação com a melhor continuação${bestMove ? `, ${bestMove}` : ''}.`;
-  }
-  if (grade === 'excellent' && bestMove === move.from + move.to + (move.promotion ?? '')) {
-    return 'Este foi o único lance que mantinha a vantagem.';
-  }
-  if (bestMove && bestMove !== move.from + move.to + (move.promotion ?? '')) {
-    return `A melhor continuação era ${bestMove}; o lance jogado preserva a posição.`;
-  }
-  return 'Este lance mantém a avaliação da posição.';
+  return `A perda estimada foi de ${loss} peões em relação à melhor continuação${bestMove ? ` (${bestMove})` : ''}.`;
 }
 
 export function classifyReviewedMoves(
@@ -274,7 +323,7 @@ export function classifyReviewedMoves(
   moves: AnalysisMove[],
   positions: PositionReview[],
 ): ReviewedMove[] {
-  return moves.map((move, index) => {
+  return moves.flatMap((move, index) => {
     const before = positions[index];
     const after = positions[index + 1];
     const lines = before?.lines ?? [];
@@ -285,7 +334,9 @@ export function classifyReviewedMoves(
     const bestMatch = bestMove === move.from + move.to + (move.promotion ?? '');
     const moveUci = move.from + move.to + (move.promotion ?? '');
     const topThree = lines.some((line) => line.pv[0] === moveUci);
+    if (!before || !after) return [];
     const classification = classifyMove(before, after, move, onlyMove, topThree, bestMatch);
+    if (!classification) return [];
     const brilliant =
       bestMatch &&
       classification.centipawnLoss <= 20 &&
@@ -309,13 +360,18 @@ export function classifyReviewedMoves(
         move.san.includes('#') ||
         Boolean(bestSan?.includes('x') || bestSan?.includes('+') || bestSan?.includes('#')));
     const strategic = isMistake && !tactical;
-    const opportunity =
-      bestSan && !bestMatch && grade === 'missed-chance' && previousScore !== null &&
-      ((move.color === 'w' && previousScore >= 150) || (move.color === 'b' && previousScore <= -150))
-        ? `Você poderia obter vantagem significativa com o lance ${bestSan}.`
-        : undefined;
+    const moverBefore = scoreForMover(before.evaluation, before.turn, move.color);
+    const moverAfter = scoreForMover(after.evaluation, after.turn, move.color);
+    const opportunity = bestSan &&
+      !bestMatch &&
+      moverBefore !== null &&
+      moverAfter !== null &&
+      moverBefore >= 150 &&
+      moverAfter <= 100
+      ? `A linha ${bestSan} mantinha pelo menos +1,50 peões para quem move; após o lance, a avaliação para esse lado é ${(moverAfter / 100).toFixed(2)}.`
+      : undefined;
 
-    return {
+    return [{
       ply: index + 1,
       move,
       before,
@@ -323,7 +379,7 @@ export function classifyReviewedMoves(
       bestMove: bestSan,
       centipawnLoss: classification.centipawnLoss,
       grade,
-      explanation: moveExplanation(move, grade, classification.centipawnLoss, bestSan),
+      explanation: moveExplanation(grade, classification.centipawnLoss, bestSan),
       isCastle,
       ...(isCastle
         ? { castleName: move.san === 'O-O' ? 'Roque Curto (lado do rei)' : 'Roque Longo (lado da dama)' }
@@ -332,7 +388,7 @@ export function classifyReviewedMoves(
       tactical,
       strategic,
       decisive,
-    };
+    }];
   });
 }
 
@@ -355,7 +411,7 @@ export function accuracyScore(moves: ReviewedMove[], color: 'w' | 'b'): number |
   const averageLoss = playerMoves.reduce((sum, review) => sum + review.centipawnLoss, 0) /
     playerMoves.length;
   const accuracy = 103.1668 * Math.exp(-0.04354 * (averageLoss / 100)) - 3.1669;
-  return Math.round(Math.max(0, Math.min(99.9, accuracy)) * 10) / 10;
+  return Math.round(Math.max(0, Math.min(100, accuracy)) * 10) / 10;
 }
 
 export function accuracyQuality(accuracy: number | null): string {
@@ -381,21 +437,85 @@ function persistGameHistory(games: SavedGame[]): SavedGame[] {
   return games;
 }
 
+function structuredMoves(pgn: string): { startingFen: string; moves: SavedGameMove[] } {
+  if (!pgn.trim()) return { startingFen: new Chess().fen(), moves: [] };
+  const chess = new Chess();
+  chess.loadPgn(pgn);
+  const history = chess.history({ verbose: true });
+  return {
+    startingFen: history[0]?.before ?? chess.fen(),
+    moves: history.map((move, index) => ({
+      ply: index + 1,
+      color: move.color,
+      from: move.from,
+      to: move.to,
+      san: move.san,
+      flags: move.flags,
+      fenBefore: move.before,
+      fenAfter: move.after,
+      ...(move.promotion ? { promotion: move.promotion } : {}),
+      ...(move.captured ? { captured: move.captured } : {}),
+      enPassant: move.flags.includes('e'),
+    })),
+  };
+}
+
+export function verifySavedGameReplay(game: SavedGame): boolean {
+  try {
+    const replay = structuredMoves(game.pgn);
+    if (game.startingFen && replay.startingFen !== game.startingFen) return false;
+    if (game.moves) {
+      if (replay.moves.length !== game.moves.length) return false;
+      for (let index = 0; index < replay.moves.length; index += 1) {
+        const actual = replay.moves[index];
+        const stored = game.moves[index];
+        if (
+          !actual ||
+          !stored ||
+          actual.ply !== stored.ply ||
+          actual.color !== stored.color ||
+          actual.from !== stored.from ||
+          actual.to !== stored.to ||
+          actual.san !== stored.san ||
+          actual.flags !== stored.flags ||
+          actual.fenBefore !== stored.fenBefore ||
+          actual.fenAfter !== stored.fenAfter ||
+          actual.promotion !== stored.promotion ||
+          actual.captured !== stored.captured ||
+          actual.enPassant !== stored.enPassant
+        ) return false;
+      }
+    }
+    if (game.status === 'completed' && game.result !== '*') {
+      const result = new Chess();
+      result.loadPgn(game.pgn);
+      if (result.header().Result !== game.result) return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export function saveInProgressGame(
   pgn: string,
   playerSide: 'white' | 'black',
   level: number,
+  opponent?: string,
 ): SavedGame[] {
   const existing = loadGameHistory();
   const activeGame = existing.find((item) => item.status === 'in-progress');
+  const replay = structuredMoves(pgn);
   const game: SavedGame = {
     id: activeGame?.id ?? `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
     date: activeGame?.date ?? new Date().toISOString(),
     result: '*',
     pgn,
+    ...replay,
     status: 'in-progress',
     playerSide,
     level,
+    ...(opponent ? { opponent } : activeGame?.opponent ? { opponent: activeGame.opponent } : {}),
   };
   return persistGameHistory([
     game,
@@ -407,14 +527,26 @@ export function saveCompletedGame(
   pgn: string,
   result: string,
   termination?: GameEndReason,
+  opponent?: string,
 ): SavedGame[] {
   const existing = loadGameHistory();
   const activeGame = existing.find((item) => item.status === 'in-progress');
+  const replay = structuredMoves(pgn);
+  const duplicate = activeGame ? undefined : existing.find((item) =>
+    item.status === 'completed' &&
+    item.pgn === pgn &&
+    item.result === result &&
+    item.termination === termination &&
+    item.opponent === opponent,
+  );
+  if (duplicate) return existing;
   const game: SavedGame = {
     id: activeGame?.id ?? `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
     date: activeGame?.date ?? new Date().toISOString(),
     result,
     pgn,
+    ...replay,
+    ...(opponent ? { opponent } : activeGame?.opponent ? { opponent: activeGame.opponent } : {}),
     status: 'completed',
     ...(activeGame?.playerSide ? { playerSide: activeGame.playerSide } : {}),
     ...(typeof activeGame?.level === 'number' ? { level: activeGame.level } : {}),
@@ -423,7 +555,7 @@ export function saveCompletedGame(
   return persistGameHistory([
     game,
     ...existing.filter(
-      (item) => item.id !== game.id && item.pgn !== pgn && item.status !== 'in-progress',
+      (item) =>       item.id !== game.id && item.status !== 'in-progress',
     ),
   ].slice(0, 20));
 }
@@ -455,6 +587,36 @@ export function loadGameHistory(): SavedGame[] {
         date: item.date,
         pgn: item.pgn,
         result: 'result' in item && typeof item.result === 'string' ? item.result : '*',
+        ...('opponent' in item && typeof item.opponent === 'string'
+          ? { opponent: item.opponent }
+          : {}),
+        ...('startingFen' in item && typeof item.startingFen === 'string'
+          ? { startingFen: item.startingFen }
+          : {}),
+        ...('moves' in item && Array.isArray(item.moves)
+          ? { moves: item.moves.filter((move: unknown): move is SavedGameMove =>
+            typeof move === 'object' &&
+            move !== null &&
+            'ply' in move &&
+            typeof move.ply === 'number' &&
+            'from' in move &&
+            typeof move.from === 'string' &&
+            'to' in move &&
+            typeof move.to === 'string' &&
+            'san' in move &&
+            typeof move.san === 'string' &&
+            'fenBefore' in move &&
+            typeof move.fenBefore === 'string' &&
+            'fenAfter' in move &&
+            typeof move.fenAfter === 'string' &&
+            'flags' in move &&
+            typeof move.flags === 'string' &&
+            'color' in move &&
+            (move.color === 'w' || move.color === 'b') &&
+            'enPassant' in move &&
+            typeof move.enPassant === 'boolean'
+          ) }
+          : {}),
         status,
         ...('playerSide' in item &&
           (item.playerSide === 'white' || item.playerSide === 'black')
@@ -472,7 +634,8 @@ export function loadGameHistory(): SavedGame[] {
             item.termination === 'stalemate' ||
             item.termination === 'draw' ||
             item.termination === 'resignation' ||
-            item.termination === 'agreement')
+            item.termination === 'agreement' ||
+            item.termination === 'timeout')
           ? { termination: item.termination }
           : {}),
       }];
